@@ -3,12 +3,15 @@
 import argparse
 import math
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 
 from src.config import BacktestConfig, RiskConfig, load_settings
+from src.database import KillSwitchStore
+from src.exchange import DATA_DIR, find_missing_bars, history_path, load_ohlcv
 from src.indicators import atr, sma
 from src.risk_manager import AccountState, RiskManager, Side
 
@@ -47,6 +50,7 @@ class BacktestResult:
     metrics: Metrics
     halt_reason: str | None
     rejected_entries: int
+    daily_halts: int
 
 
 @dataclass
@@ -93,7 +97,17 @@ def run_backtest(
 ) -> BacktestResult:
     """Simulate `signals` (the position wanted after each bar close) through the risk engine."""
     _validate_inputs(ohlc, signals)
-    risk_manager = RiskManager(risk_config)
+    # A simulated breach must never trip the persistent live kill switch.
+    with closing(KillSwitchStore(":memory:")) as kill_switch_store:
+        return _simulate(ohlc, signals, RiskManager(risk_config, kill_switch_store), config)
+
+
+def _simulate(
+    ohlc: pd.DataFrame,
+    signals: pd.Series,
+    risk_manager: RiskManager,
+    config: BacktestConfig,
+) -> BacktestResult:
     atr_values = atr(ohlc["high"], ohlc["low"], ohlc["close"], config.atr_period).to_numpy()
     opens, highs, lows, closes = (ohlc[column].to_numpy(dtype=float) for column in REQUIRED_COLUMNS)
     wanted_positions = signals.to_numpy()
@@ -132,13 +146,8 @@ def run_backtest(
         )
 
     for index in range(len(ohlc)):
-        day = timestamps[index].normalize()
-        if day != current_day:
-            current_day = day
-            day_start_equity = equity
-
+        wanted = int(wanted_positions[index - 1]) if index > 0 else 0
         if index > 0:
-            wanted = int(wanted_positions[index - 1])
             if position is not None and halt_reason is not None:
                 close_position(position, index, opens[index], "kill_switch")
                 position = None
@@ -146,6 +155,13 @@ def run_backtest(
                 close_position(position, index, opens[index], "signal")
                 position = None
 
+        # After the exits above, so a breach on the day's last bar still flattens at midnight.
+        day = timestamps[index].normalize()
+        if day != current_day:
+            current_day = day
+            day_start_equity = equity
+
+        if index > 0:
             if wanted != acted_on_signal and wanted != 0:
                 side = Side.LONG if wanted == 1 else Side.SHORT
                 decision = risk_manager.evaluate_entry(
@@ -153,7 +169,7 @@ def run_backtest(
                     opens[index],
                     # The ATR of the bar still forming would leak this bar's range into the stop.
                     atr_values[index - 1],
-                    AccountState(cash, peak_equity, day_start_equity),
+                    AccountState(cash, peak_equity, day_start_equity, timestamps[index]),
                 )
                 if decision.approved and decision.stop_price is not None:
                     entry_friction = decision.quantity * opens[index] * config.friction_rate
@@ -186,7 +202,7 @@ def run_backtest(
         equity = cash + (position.gross_pnl(closes[index]) if position is not None else 0.0)
         peak_equity = max(peak_equity, equity)
         halt_reason = risk_manager.kill_switch_reason(
-            AccountState(equity, peak_equity, day_start_equity)
+            AccountState(equity, peak_equity, day_start_equity, timestamps[index])
         )
         equity_values.append(equity)
 
@@ -201,6 +217,7 @@ def run_backtest(
         metrics=compute_metrics(equity_curve, [trade.net_pnl for trade in trades]),
         halt_reason=halt_reason,
         rejected_entries=rejected_entries,
+        daily_halts=risk_manager.daily_halts_tripped,
     )
 
 
@@ -280,7 +297,8 @@ def format_report(result: BacktestResult, config: BacktestConfig) -> str:
             f"Friction paid:    {sum(trade.friction_paid for trade in trades):,.2f} "
             f"({config.friction_rate:.2%} per side)",
             f"Rejected entries: {result.rejected_entries}",
-            f"Halt reason:      {result.halt_reason or 'none'}",
+            f"Daily halts:      {result.daily_halts}",
+            f"Halt at end:      {result.halt_reason or 'none'}",
             f"CAGR:             {result.metrics.cagr:.2%}",
             f"Sharpe ratio:     {result.metrics.sharpe:.2f}",
             f"Max drawdown:     {result.metrics.max_drawdown:.2%}",
@@ -291,6 +309,7 @@ def format_report(result: BacktestResult, config: BacktestConfig) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run a backtest.")
+    parser.add_argument("--exchange", default="binance")
     parser.add_argument("--symbol", default="BTC/USDC:USDC")
     parser.add_argument("--timeframe", default="4h")
     parser.add_argument("--days", type=int, default=365)
@@ -298,15 +317,30 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--friction", type=float, default=BacktestConfig().friction_rate)
     arguments = parser.parse_args()
-    if not arguments.dummy:
-        parser.error("historical data needs exchange.py, which is not built yet; pass --dummy")
 
-    ohlc = make_dummy_ohlc(arguments.days, arguments.timeframe, arguments.seed)
+    if arguments.dummy:
+        ohlc = make_dummy_ohlc(arguments.days, arguments.timeframe, arguments.seed)
+        source = f"SYNTHETIC random walk (seed {arguments.seed}), labelled {arguments.symbol}"
+    else:
+        path = history_path(DATA_DIR, arguments.exchange, arguments.symbol, arguments.timeframe)
+        if not path.exists():
+            parser.error(
+                f"no cached history at {path}; run: python -m src.exchange "
+                f"--exchange {arguments.exchange} --symbol {arguments.symbol} "
+                f"--timeframe {arguments.timeframe} --days {arguments.days}"
+            )
+        history = load_ohlcv(path)
+        ohlc = history[history.index >= history.index[-1] - pd.Timedelta(days=arguments.days)]
+        source = (
+            f"{arguments.exchange} {arguments.symbol} {arguments.timeframe}, "
+            f"{len(find_missing_bars(ohlc, arguments.timeframe))} missing bars"
+        )
+
     config = BacktestConfig(friction_rate=arguments.friction)
     result = run_backtest(
         ohlc, sma_crossover_signals(ohlc["close"]), load_settings().risk, config
     )
-    print(f"Data: SYNTHETIC random walk (seed {arguments.seed}), labelled {arguments.symbol}")
+    print(f"Data: {source}")
     print(format_report(result, config))
 
 

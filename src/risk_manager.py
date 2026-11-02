@@ -1,10 +1,12 @@
-"""Pre-trade risk engine: position sizing, ATR stops and a latching kill switch."""
+"""Pre-trade risk engine: position sizing, ATR stops and the two-tier kill switch."""
 
 import math
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from enum import Enum
 
 from src.config import RiskConfig
+from src.database import KillSwitchStore
 
 
 class Side(str, Enum):
@@ -17,6 +19,7 @@ class AccountState:
     equity: float
     peak_equity: float
     day_start_equity: float
+    as_of: datetime
 
 
 @dataclass(frozen=True)
@@ -35,23 +38,58 @@ def _rejected(reason: str) -> EntryDecision:
     return EntryDecision(approved=False, quantity=0.0, stop_price=None, reason=reason)
 
 
+def _utc_day(moment: datetime) -> date:
+    if moment.tzinfo is None:
+        raise ValueError("account timestamps must be timezone-aware")
+    return moment.astimezone(UTC).date()
+
+
 class RiskManager:
-    def __init__(self, config: RiskConfig) -> None:
+    def __init__(self, config: RiskConfig, kill_switch_store: KillSwitchStore) -> None:
         self._config = config
-        self._halt_reason: str | None = None
+        self._store = kill_switch_store
+        self._daily_halt_day: date | None = None
+        self._daily_halt_reason: str | None = None
+        self.daily_halts_tripped = 0
 
     def stop_price(self, side: Side, entry_price: float, atr_value: float) -> float:
         distance = self._config.atr_stop_multiplier * atr_value
         return entry_price - distance if side is Side.LONG else entry_price + distance
 
     def kill_switch_reason(self, account: AccountState) -> str | None:
-        """Return why trading is halted. A trip latches until `reset_kill_switch` is called."""
-        if self._halt_reason is None:
-            self._halt_reason = self._find_breach(account)
-        return self._halt_reason
+        """Return why trading is halted.
 
-    def reset_kill_switch(self) -> None:
-        self._halt_reason = None
+        Max drawdown trips the hard switch, which persists until reset in SQLite. Max daily
+        loss halts trading only for the rest of the UTC day.
+        """
+        day = _utc_day(account.as_of)
+        hard_reason = self._store.active_reason()
+        if hard_reason is not None:
+            return hard_reason
+        if not all(
+            _is_positive_number(value)
+            for value in (account.equity, account.peak_equity, account.day_start_equity)
+        ):
+            return "invalid account state"
+
+        drawdown = (account.peak_equity - account.equity) / account.peak_equity
+        if drawdown >= self._config.max_drawdown:
+            reason = f"max drawdown breached: {drawdown:.2%}"
+            self._store.trip(reason, account.as_of)
+            return reason
+
+        if self._daily_halt_day == day:
+            return self._daily_halt_reason
+        self._daily_halt_day = None
+        self._daily_halt_reason = None
+
+        daily_loss = (account.day_start_equity - account.equity) / account.day_start_equity
+        if daily_loss >= self._config.max_daily_loss:
+            self._daily_halt_day = day
+            self._daily_halt_reason = f"max daily loss breached: {daily_loss:.2%}"
+            self.daily_halts_tripped += 1
+            return self._daily_halt_reason
+        return None
 
     def evaluate_entry(
         self, side: Side, entry_price: float, atr_value: float, account: AccountState
@@ -75,17 +113,3 @@ class RiskManager:
             stop_price=stop_price,
             reason="approved",
         )
-
-    def _find_breach(self, account: AccountState) -> str | None:
-        if not all(
-            _is_positive_number(value)
-            for value in (account.equity, account.peak_equity, account.day_start_equity)
-        ):
-            return "invalid account state"
-        drawdown = (account.peak_equity - account.equity) / account.peak_equity
-        if drawdown >= self._config.max_drawdown:
-            return f"max drawdown breached: {drawdown:.2%}"
-        daily_loss = (account.day_start_equity - account.equity) / account.day_start_equity
-        if daily_loss >= self._config.max_daily_loss:
-            return f"max daily loss breached: {daily_loss:.2%}"
-        return None

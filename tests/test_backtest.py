@@ -1,4 +1,5 @@
 import math
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -302,3 +303,30 @@ def test_unknown_signal_value_is_rejected() -> None:
     frame = make_frame([100.0] * 3)
     with pytest.raises(ValueError):
         run_backtest(frame, make_signals(frame, [0, 2, 0]), RISK, CONFIG)
+
+
+def test_daily_halt_lifts_at_midnight_and_trading_resumes() -> None:
+    # Six 4h bars per day. The gap to 88 costs 25 units about 3%: a daily breach, not a hard one.
+    frame = make_frame([100.0] * 4 + [88.0] * 8)
+    signals = make_signals(frame, [0, 0, 1, 1, -1, -1, -1, 0, 1, 1, 1, 1])
+
+    result = run_backtest(frame, signals, RISK, CONFIG)
+
+    assert result.daily_halts == 1
+    assert result.rejected_entries == 1
+    assert result.halt_reason is None
+    assert result.trades[0].exit_reason == "stop"
+    assert result.trades[1].entry_time == frame.index[9]
+
+
+def test_backtest_never_touches_the_persistent_kill_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    frame = make_frame([100.0, 100.0, 100.0, 100.0, 50.0, 50.0, 50.0])
+    signals = make_signals(frame, [0, 0, 1, 1, 1, 1, 1])
+
+    result = run_backtest(frame, signals, RISK, CONFIG)
+
+    assert result.halt_reason is not None
+    assert list(tmp_path.iterdir()) == []
