@@ -13,6 +13,7 @@ from src.exchange import (
     load_funding,
     load_ohlcv,
     require_perpetual,
+    resolve_since_ms,
     save_funding,
     save_ohlcv,
 )
@@ -274,3 +275,12 @@ def test_perpetual_market_is_accepted() -> None:
 def test_spot_market_is_rejected_for_perpetual_history() -> None:
     with pytest.raises(ValueError):
         require_perpetual(FakeMarkets(is_swap=False), "BTC/USDT")
+
+
+def test_explicit_start_date_is_used_as_utc_midnight() -> None:
+    assert resolve_since_ms("2020-01-01", days=730, now_ms=1_800_000_000_000) == 1_577_836_800_000
+
+
+def test_without_a_start_date_the_window_counts_back_from_now() -> None:
+    now_ms = 1_800_000_000_000
+    assert resolve_since_ms(None, days=2, now_ms=now_ms) == now_ms - 2 * 86_400_000

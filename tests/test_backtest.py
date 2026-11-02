@@ -5,8 +5,19 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.backtest import compute_metrics, make_dummy_ohlc, run_backtest
+from src.backtest import (
+    ROBUSTNESS_SUITE,
+    SuiteEntry,
+    buy_and_hold_equity,
+    compute_metrics,
+    load_market_data,
+    make_dummy_ohlc,
+    run_backtest,
+    run_suite,
+    yearly_results,
+)
 from src.config import BacktestConfig, RiskConfig
+from src.exchange import FUNDING_FILE_LABEL, history_path, save_funding, save_ohlcv
 from src.risk_manager import Side
 from src.strategy import Signal, generate_signals
 
@@ -461,3 +472,127 @@ def test_backtest_never_touches_the_persistent_kill_switch(
 
     assert result.halt_reason is not None
     assert list(tmp_path.iterdir()) == []
+
+
+def test_win_rate_counts_profitable_trades() -> None:
+    index = pd.date_range("2025-01-01", periods=2, freq="D", tz="UTC")
+    metrics = compute_metrics(pd.Series([100.0, 101.0], index=index), [10.0, -5.0, -1.0, 2.0])
+    assert metrics.win_rate == 0.5
+
+
+def test_win_rate_is_undefined_without_trades() -> None:
+    index = pd.date_range("2025-01-01", periods=2, freq="D", tz="UTC")
+    assert math.isnan(compute_metrics(pd.Series([100.0, 101.0], index=index), []).win_rate)
+
+
+def cached_market(data_dir: Path, symbol: str = "BTC/USDT:USDT", days: int = 300) -> pd.DataFrame:
+    frame = make_dummy_ohlc(days=days, timeframe="4h", seed=11)
+    frame["volume"] = 1.0
+    frame = frame.rename_axis("timestamp")
+    save_ohlcv(frame, history_path(data_dir, "binance", symbol, "4h"))
+    funding = pd.Series(0.0001, index=frame.index[::2], name="funding_rate").rename_axis("timestamp")
+    save_funding(funding, history_path(data_dir, "binance", symbol, FUNDING_FILE_LABEL))
+    return frame
+
+
+def test_market_data_window_includes_start_and_excludes_end(tmp_path: Path) -> None:
+    frame = cached_market(tmp_path)
+
+    ohlc, funding = load_market_data(
+        tmp_path, "binance", "BTC/USDT:USDT", "4h", "2025-02-01", "2025-03-01"
+    )
+
+    assert ohlc.index[0] == pd.Timestamp("2025-02-01", tz="UTC")
+    assert ohlc.index[-1] == pd.Timestamp("2025-02-28 20:00", tz="UTC")
+    assert funding is not None
+    assert funding.index[0] >= ohlc.index[0]
+    assert funding.index[-1] < pd.Timestamp("2025-03-01", tz="UTC")
+    assert len(ohlc) < len(frame)
+
+
+def test_missing_cached_history_is_reported_with_the_download_command(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="src.exchange"):
+        load_market_data(tmp_path, "binance", "ETH/USDT:USDT", "4h", "2025-01-01", "2025-02-01")
+
+
+def test_perpetual_without_cached_funding_is_rejected(tmp_path: Path) -> None:
+    cached_market(tmp_path)
+    history_path(tmp_path, "binance", "BTC/USDT:USDT", FUNDING_FILE_LABEL).unlink()
+
+    with pytest.raises(FileNotFoundError):
+        load_market_data(tmp_path, "binance", "BTC/USDT:USDT", "4h", "2025-01-01", "2025-02-01")
+
+
+def test_empty_window_is_rejected(tmp_path: Path) -> None:
+    cached_market(tmp_path)
+
+    with pytest.raises(ValueError):
+        load_market_data(tmp_path, "binance", "BTC/USDT:USDT", "4h", "2030-01-01", "2030-02-01")
+
+
+def test_suite_runs_the_exact_default_parameters_on_every_entry(tmp_path: Path) -> None:
+    cached_market(tmp_path, "BTC/USDT:USDT")
+    cached_market(tmp_path, "ETH/USDT:USDT")
+    entries = (
+        SuiteEntry("BTC", "BTC/USDT:USDT", "2025-01-01", "2025-10-01"),
+        SuiteEntry("ETH", "ETH/USDT:USDT", "2025-01-01", "2025-10-01"),
+    )
+
+    rows = run_suite(entries, tmp_path, "binance", "4h")
+
+    assert [row.label for row in rows] == ["BTC", "ETH"]
+    ohlc, funding = load_market_data(
+        tmp_path, "binance", "BTC/USDT:USDT", "4h", "2025-01-01", "2025-10-01"
+    )
+    direct = run_backtest(ohlc, generate_signals(ohlc), RiskConfig(), BacktestConfig(), funding)
+    pd.testing.assert_series_equal(rows[0].result.equity_curve, direct.equity_curve)
+
+
+def test_suite_ignores_risk_overrides_from_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cached_market(tmp_path)
+    entry = SuiteEntry("BTC", "BTC/USDT:USDT", "2025-01-01", "2025-10-01")
+    baseline = run_suite((entry,), tmp_path, "binance", "4h")[0].result.equity_curve
+
+    monkeypatch.setenv("RISK_PER_TRADE", "0.05")
+
+    pd.testing.assert_series_equal(
+        run_suite((entry,), tmp_path, "binance", "4h")[0].result.equity_curve, baseline
+    )
+
+
+def test_default_parameters_match_the_specification() -> None:
+    assert RiskConfig().risk_per_trade == 0.0025
+    assert RiskConfig().atr_stop_multiplier == 2.0
+    assert BacktestConfig().friction_rate == 0.0010
+    assert BacktestConfig().atr_period == 14
+
+
+def test_robustness_suite_covers_the_requested_datasets() -> None:
+    assert [(entry.symbol, entry.since) for entry in ROBUSTNESS_SUITE] == [
+        ("BTC/USDT:USDT", "2020-01-01"),
+        ("BTC/USDT:USDT", "2024-11-03"),
+        ("ETH/USDT:USDT", "2024-11-03"),
+        ("SOL/USDT:USDT", "2024-11-03"),
+    ]
+    assert len({entry.until for entry in ROBUSTNESS_SUITE}) == 1
+
+
+def test_yearly_results_are_independent_runs_per_calendar_year() -> None:
+    frame = make_dummy_ohlc(days=800, timeframe="4h", seed=6)
+    signals = generate_signals(frame)
+
+    results = yearly_results(frame, signals, None)
+
+    assert list(results) == [2025, 2026, 2027]
+    assert all(result.equity_curve.iloc[0] == 10_000.0 for result in results.values())
+    assert results[2026].equity_curve.index[0] == pd.Timestamp("2026-01-01", tz="UTC")
+    assert results[2026].equity_curve.index[-1].year == 2026
+
+
+def test_buy_and_hold_tracks_price_from_the_first_open() -> None:
+    frame = make_frame([100.0, 110.0, 120.0])
+
+    assert buy_and_hold_equity(frame, 10_000.0).iloc[-1] == pytest.approx(12_000.0)
+    assert buy_and_hold_equity(frame, 10_000.0).iloc[0] == pytest.approx(10_000.0)

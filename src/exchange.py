@@ -219,6 +219,12 @@ def load_funding(path: Path) -> pd.Series:
     return rates
 
 
+def resolve_since_ms(since: str | None, days: int, now_ms: int) -> int:
+    if since is None:
+        return now_ms - days * 86_400_000
+    return int((pd.Timestamp(since, tz="UTC") - UNIX_EPOCH) / pd.Timedelta(milliseconds=1))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Download perpetual futures OHLCV and funding history to the local cache."
@@ -227,13 +233,14 @@ def main() -> None:
     parser.add_argument("--symbol", default=DEFAULT_PERPETUAL_SYMBOL)
     parser.add_argument("--timeframe", default="4h")
     parser.add_argument("--days", type=int, default=730)
+    parser.add_argument("--since", help="start date, e.g. 2020-01-01; overrides --days")
     arguments = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
 
     exchange = create_exchange(arguments.exchange)
     require_perpetual(exchange, arguments.symbol)
     until_ms = int(exchange.milliseconds())
-    since_ms = until_ms - arguments.days * 86_400_000
+    since_ms = resolve_since_ms(arguments.since, arguments.days, until_ms)
     frame = fetch_ohlcv_history(exchange, arguments.symbol, arguments.timeframe, since_ms, until_ms)
     if frame.empty:
         raise SystemExit(f"no candles returned for {arguments.symbol}")

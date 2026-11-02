@@ -5,6 +5,7 @@ import math
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -50,6 +51,7 @@ class Metrics:
     sharpe: float
     max_drawdown: float
     profit_factor: float
+    win_rate: float
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,35 @@ class BacktestResult:
     halt_reason: str | None
     rejected_entries: int
     daily_halts: int
+
+
+@dataclass(frozen=True)
+class SuiteEntry:
+    label: str
+    symbol: str
+    since: str
+    until: str
+
+
+@dataclass(frozen=True)
+class SuiteRow:
+    label: str
+    ohlc: pd.DataFrame
+    funding_rates: pd.Series | None
+    result: BacktestResult
+    buy_and_hold: Metrics
+    missing_bars: int
+
+
+# Fixed dates keep results reproducible as the cache grows. The end is exclusive.
+SUITE_END = "2026-11-02 20:00"
+TWO_YEAR_START = "2024-11-03"
+ROBUSTNESS_SUITE = (
+    SuiteEntry("BTC 2020-2026", "BTC/USDT:USDT", "2020-01-01", SUITE_END),
+    SuiteEntry("BTC 2 years", "BTC/USDT:USDT", TWO_YEAR_START, SUITE_END),
+    SuiteEntry("ETH 2 years", "ETH/USDT:USDT", TWO_YEAR_START, SUITE_END),
+    SuiteEntry("SOL 2 years", "SOL/USDT:USDT", TWO_YEAR_START, SUITE_END),
+)
 
 
 @dataclass
@@ -266,6 +297,7 @@ def compute_metrics(equity_curve: pd.Series, trade_pnls: Sequence[float]) -> Met
         sharpe=float(sharpe),
         max_drawdown=float(drawdowns.max()),
         profit_factor=float(profit_factor),
+        win_rate=sum(pnl > 0 for pnl in trade_pnls) / len(trade_pnls) if trade_pnls else math.nan,
     )
 
 
@@ -294,15 +326,13 @@ def make_dummy_ohlc(days: int, timeframe: str, seed: int) -> pd.DataFrame:
 
 def format_report(result: BacktestResult, config: BacktestConfig) -> str:
     trades = result.trades
-    winners = sum(1 for trade in trades if trade.net_pnl > 0)
-    win_rate = winners / len(trades) if trades else math.nan
     return "\n".join(
         [
             f"Period:           {result.equity_curve.index[0]:%Y-%m-%d} to "
             f"{result.equity_curve.index[-1]:%Y-%m-%d} ({len(result.equity_curve)} bars)",
             f"Start equity:     {config.initial_capital:,.2f}",
             f"Final equity:     {result.equity_curve.iloc[-1]:,.2f}",
-            f"Trades:           {len(trades)} (win rate {win_rate:.1%})",
+            f"Trades:           {len(trades)} (win rate {result.metrics.win_rate:.1%})",
             f"Friction paid:    {sum(trade.friction_paid for trade in trades):,.2f} "
             f"({config.friction_rate:.2%} per side)",
             f"Funding paid:     {sum(trade.funding_paid for trade in trades):,.2f}",
@@ -317,38 +347,173 @@ def format_report(result: BacktestResult, config: BacktestConfig) -> str:
     )
 
 
+def load_market_data(
+    data_dir: Path,
+    exchange_id: str,
+    symbol: str,
+    timeframe: str,
+    since: str | None,
+    until: str | None,
+) -> tuple[pd.DataFrame, pd.Series | None]:
+    """Load cached candles and funding for the half-open window [since, until)."""
+    path = history_path(data_dir, exchange_id, symbol, timeframe)
+    funding_file = history_path(data_dir, exchange_id, symbol, FUNDING_FILE_LABEL)
+    is_perpetual = ":" in symbol
+    if not path.exists() or (is_perpetual and not funding_file.exists()):
+        raise FileNotFoundError(
+            f"no cached history for {symbol}; run: python -m src.exchange "
+            f"--exchange {exchange_id} --symbol {symbol} --timeframe {timeframe}"
+        )
+
+    def in_window(index: pd.Index) -> np.ndarray:
+        mask = np.ones(len(index), dtype=bool)
+        if since is not None:
+            mask &= index >= pd.Timestamp(since, tz="UTC")
+        if until is not None:
+            mask &= index < pd.Timestamp(until, tz="UTC")
+        return mask
+
+    history = load_ohlcv(path)
+    ohlc = history[in_window(history.index)]
+    if ohlc.empty:
+        raise ValueError(f"no cached candles for {symbol} in [{since}, {until})")
+    if not is_perpetual:
+        return ohlc, None
+    funding = load_funding(funding_file)
+    return ohlc, funding[in_window(funding.index)]
+
+
+def buy_and_hold_equity(ohlc: pd.DataFrame, capital: float) -> pd.Series:
+    return ohlc["close"] / ohlc["open"].iloc[0] * capital
+
+
+def yearly_results(
+    ohlc: pd.DataFrame, signals: pd.Series, funding_rates: pd.Series | None
+) -> dict[int, BacktestResult]:
+    """Run each calendar year from fresh capital, so one halt cannot hide later regimes."""
+    results: dict[int, BacktestResult] = {}
+    for year in sorted(set(ohlc.index.year)):
+        in_year = ohlc.index.year == year
+        results[int(year)] = run_backtest(
+            ohlc[in_year], signals[in_year], RiskConfig(), BacktestConfig(), funding_rates
+        )
+    return results
+
+
+def run_suite(
+    entries: Sequence[SuiteEntry], data_dir: Path, exchange_id: str, timeframe: str
+) -> list[SuiteRow]:
+    """Run every entry with the same default parameters, ignoring environment overrides."""
+    rows = []
+    for entry in entries:
+        ohlc, funding_rates = load_market_data(
+            data_dir, exchange_id, entry.symbol, timeframe, entry.since, entry.until
+        )
+        config = BacktestConfig()
+        rows.append(
+            SuiteRow(
+                label=entry.label,
+                ohlc=ohlc,
+                funding_rates=funding_rates,
+                result=run_backtest(
+                    ohlc, generate_signals(ohlc), RiskConfig(), config, funding_rates
+                ),
+                buy_and_hold=compute_metrics(
+                    buy_and_hold_equity(ohlc, config.initial_capital), []
+                ),
+                missing_bars=len(find_missing_bars(ohlc, timeframe)),
+            )
+        )
+    return rows
+
+
+def format_comparison(rows: Sequence[SuiteRow]) -> str:
+    header = (
+        f"{'Dataset':<16}{'Bars':>7}{'Miss':>5}{'Trades':>7}{'CAGR':>9}{'Sharpe':>8}{'MaxDD':>8}"
+        f"{'PF':>7}{'WinRate':>9}{'B&H CAGR':>10}{'B&H DD':>8}  Halt"
+    )
+    lines = [header]
+    for row in rows:
+        metrics = row.result.metrics
+        halt = "-"
+        if row.result.halt_reason is not None:
+            halt = f"{row.result.trades[-1].exit_time:%Y-%m-%d}: {row.result.halt_reason}"
+        lines.append(
+            f"{row.label:<16}{len(row.ohlc):>7}{row.missing_bars:>5}{len(row.result.trades):>7}"
+            f"{metrics.cagr:>9.2%}{metrics.sharpe:>8.2f}{metrics.max_drawdown:>8.2%}"
+            f"{metrics.profit_factor:>7.2f}{metrics.win_rate:>9.1%}"
+            f"{row.buy_and_hold.cagr:>10.2%}{row.buy_and_hold.max_drawdown:>8.2%}  {halt}"
+        )
+    return "\n".join(lines)
+
+
+def format_yearly(row: SuiteRow) -> str:
+    lines = [f"{row.label}, each calendar year from fresh capital:"]
+    lines.append(f"{'Year':<6}{'Trades':>7}{'Return':>9}{'Sharpe':>8}{'MaxDD':>8}{'PF':>7}{'WinRate':>9}{'B&H':>9}  Halt")
+    signals = generate_signals(row.ohlc)
+    for year, result in yearly_results(row.ohlc, signals, row.funding_rates).items():
+        metrics = result.metrics
+        equity = result.equity_curve
+        in_year = row.ohlc[row.ohlc.index.year == year]
+        buy_and_hold = in_year["close"].iloc[-1] / in_year["open"].iloc[0] - 1
+        lines.append(
+            f"{year:<6}{len(result.trades):>7}{equity.iloc[-1] / equity.iloc[0] - 1:>9.2%}"
+            f"{metrics.sharpe:>8.2f}{metrics.max_drawdown:>8.2%}{metrics.profit_factor:>7.2f}"
+            f"{metrics.win_rate:>9.1%}{buy_and_hold:>9.2%}  {result.halt_reason or '-'}"
+        )
+    return "\n".join(lines)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run a backtest.")
     parser.add_argument("--exchange", default="binance")
     parser.add_argument("--symbol", default=DEFAULT_PERPETUAL_SYMBOL)
     parser.add_argument("--timeframe", default="4h")
     parser.add_argument("--days", type=int, default=365)
+    parser.add_argument("--since", help="start date, inclusive; overrides --days")
+    parser.add_argument("--until", help="end date, exclusive")
     parser.add_argument("--dummy", action="store_true", help="use synthetic random-walk data")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--friction", type=float, default=BacktestConfig().friction_rate)
+    parser.add_argument(
+        "--suite", action="store_true", help="run the robustness suite with default parameters"
+    )
     arguments = parser.parse_args()
 
+    if arguments.suite:
+        try:
+            rows = run_suite(ROBUSTNESS_SUITE, DATA_DIR, arguments.exchange, arguments.timeframe)
+        except FileNotFoundError as error:
+            parser.error(str(error))
+        print(format_comparison(rows))
+        print()
+        print(format_yearly(rows[0]))
+        return
+
+    funding_rates: pd.Series | None = None
     if arguments.dummy:
         ohlc = make_dummy_ohlc(arguments.days, arguments.timeframe, arguments.seed)
-        funding_rates = None
         source = f"SYNTHETIC random walk (seed {arguments.seed}), labelled {arguments.symbol}"
     else:
-        path = history_path(DATA_DIR, arguments.exchange, arguments.symbol, arguments.timeframe)
-        if not path.exists():
-            parser.error(
-                f"no cached history at {path}; run: python -m src.exchange "
-                f"--exchange {arguments.exchange} --symbol {arguments.symbol} "
-                f"--timeframe {arguments.timeframe} --days {arguments.days}"
+        since = arguments.since
+        if since is None and arguments.until is None:
+            history_file = history_path(
+                DATA_DIR, arguments.exchange, arguments.symbol, arguments.timeframe
             )
-        funding_file = history_path(
-            DATA_DIR, arguments.exchange, arguments.symbol, FUNDING_FILE_LABEL
-        )
-        is_perpetual = ":" in arguments.symbol
-        if is_perpetual and not funding_file.exists():
-            parser.error(f"no cached funding history at {funding_file}; run src.exchange first")
-        funding_rates = load_funding(funding_file) if is_perpetual else None
-        history = load_ohlcv(path)
-        ohlc = history[history.index >= history.index[-1] - pd.Timedelta(days=arguments.days)]
+            if history_file.exists():
+                last_bar = load_ohlcv(history_file).index[-1]
+                since = str(last_bar - pd.Timedelta(days=arguments.days))
+        try:
+            ohlc, funding_rates = load_market_data(
+                DATA_DIR,
+                arguments.exchange,
+                arguments.symbol,
+                arguments.timeframe,
+                since,
+                arguments.until,
+            )
+        except (FileNotFoundError, ValueError) as error:
+            parser.error(str(error))
         source = (
             f"{arguments.exchange} {arguments.symbol} {arguments.timeframe}, "
             f"{len(find_missing_bars(ohlc, arguments.timeframe))} missing bars"
