@@ -1,19 +1,29 @@
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from src import backtest
 from src.backtest import (
+    BASKET_SUITE,
     ROBUSTNESS_SUITE,
+    GoNoGo,
+    Metrics,
     SuiteEntry,
     buy_and_hold_equity,
     compute_metrics,
+    evaluate_go_no_go,
+    format_basket_report,
     load_market_data,
     make_dummy_ohlc,
+    peak_gross_exposure,
     run_backtest,
+    run_basket,
     run_suite,
+    shared_account_equity,
     yearly_results,
 )
 from src.config import BacktestConfig, RiskConfig
@@ -596,3 +606,148 @@ def test_buy_and_hold_tracks_price_from_the_first_open() -> None:
 
     assert buy_and_hold_equity(frame, 10_000.0).iloc[-1] == pytest.approx(12_000.0)
     assert buy_and_hold_equity(frame, 10_000.0).iloc[0] == pytest.approx(10_000.0)
+
+
+def daily_curve(values: list[float], start: str = "2025-01-01") -> pd.Series:
+    return pd.Series(values, index=pd.date_range(start, periods=len(values), freq="D", tz="UTC"))
+
+
+def test_shared_equity_sums_profit_and_loss_on_one_account() -> None:
+    first = daily_curve([10_000.0, 10_100.0, 10_200.0])
+    second = daily_curve([10_000.0, 9_900.0, 10_050.0])
+
+    shared = shared_account_equity([first, second], 10_000.0)
+
+    assert shared.tolist() == [10_000.0, 10_000.0, 10_250.0]
+
+
+def test_shared_equity_is_flat_before_listing_and_after_delisting() -> None:
+    delisted = daily_curve([10_000.0, 9_000.0])
+    late_listing = daily_curve([10_000.0, 10_500.0], start="2025-01-03")
+
+    shared = shared_account_equity([delisted, late_listing], 10_000.0)
+
+    assert shared.tolist() == [10_000.0, 9_000.0, 9_000.0, 9_500.0]
+
+
+def test_peak_gross_exposure_adds_overlapping_positions() -> None:
+    frame = make_frame([100.0] * 9)
+    first = run_backtest(frame, make_signals(frame, [0, 0, 1, 1, 1, 0, 0, 0, 0]), RISK, CONFIG)
+    second = run_backtest(frame, make_signals(frame, [0, 0, 0, 1, 1, 1, 0, 0, 0]), RISK, CONFIG)
+
+    # Each position is 25 units at 100, and the two overlap between bars 4 and 6.
+    assert peak_gross_exposure(first.trades + second.trades, 10_000.0) == pytest.approx(0.5)
+
+
+def test_positions_closing_and_opening_at_the_same_time_do_not_overlap() -> None:
+    frame = make_frame([100.0] * 8)
+    trades = run_backtest(frame, make_signals(frame, [0, 0, 1, -1, -1, 0, 0, 0]), RISK, CONFIG).trades
+
+    assert len(trades) == 2
+    assert peak_gross_exposure(trades, 10_000.0) == pytest.approx(0.25)
+
+
+def make_metrics(profit_factor: float, max_drawdown: float) -> Metrics:
+    return Metrics(
+        cagr=0.05, sharpe=1.0, max_drawdown=max_drawdown, profit_factor=profit_factor, win_rate=0.3
+    )
+
+
+def test_basket_passes_only_when_both_criteria_are_met() -> None:
+    verdict = evaluate_go_no_go(make_metrics(1.21, 0.09))
+
+    assert verdict.passed
+    assert verdict.failures == ()
+
+
+@pytest.mark.parametrize(
+    ("profit_factor", "max_drawdown", "expected_failures"),
+    [
+        (1.2, 0.05, 1),
+        (1.1, 0.05, 1),
+        (1.5, 0.10, 1),
+        (1.5, 0.20, 1),
+        (1.0, 0.20, 2),
+        (math.nan, 0.05, 1),
+        (1.5, math.nan, 1),
+    ],
+)
+def test_basket_fails_at_or_beyond_the_limits(
+    profit_factor: float, max_drawdown: float, expected_failures: int
+) -> None:
+    verdict = evaluate_go_no_go(make_metrics(profit_factor, max_drawdown))
+
+    assert not verdict.passed
+    assert len(verdict.failures) == expected_failures
+
+
+def small_basket(data_dir: Path) -> tuple[SuiteEntry, ...]:
+    cached_market(data_dir, "BTC/USDT:USDT")
+    cached_market(data_dir, "ETH/USDT:USDT")
+    return (
+        SuiteEntry("BTC", "BTC/USDT:USDT", "2025-01-01", "2025-10-01"),
+        SuiteEntry("ETH", "ETH/USDT:USDT", "2025-01-01", "2025-10-01"),
+    )
+
+
+def test_basket_metrics_pool_every_trade_and_use_the_shared_account(tmp_path: Path) -> None:
+    result = run_basket(small_basket(tmp_path), tmp_path, "binance", "4h")
+
+    all_trades = [trade for row in result.rows for trade in row.result.trades]
+    expected = compute_metrics(result.shared_equity, [trade.net_pnl for trade in all_trades])
+    assert result.metrics == expected
+    assert result.shared_equity.iloc[-1] == pytest.approx(
+        10_000.0 + sum(trade.net_pnl for trade in all_trades)
+    )
+
+
+def test_basket_refuses_to_run_with_a_missing_asset(tmp_path: Path) -> None:
+    entries = small_basket(tmp_path) + (
+        SuiteEntry("SOL", "SOL/USDT:USDT", "2025-01-01", "2025-10-01"),
+    )
+
+    with pytest.raises(FileNotFoundError):
+        run_basket(entries, tmp_path, "binance", "4h")
+
+
+def test_basket_definition_includes_requested_and_delisted_assets() -> None:
+    labels = [entry.label for entry in BASKET_SUITE]
+
+    assert len(labels) == len(set(labels)) >= 15
+    assert {"BTC", "ETH", "SOL", "ADA", "XRP", "AVAX", "LINK", "DOT", "BNB", "POL"} <= set(labels)
+    assert {"FTT", "XEM", "ALPHA"} <= set(labels)
+    assert {entry.since for entry in BASKET_SUITE} == {"2020-01-01"}
+    assert len({entry.until for entry in BASKET_SUITE}) == 1
+
+
+@pytest.mark.parametrize(("profit_factor", "banner"), [(1.5, "GO"), (1.0, "NO-GO")])
+def test_basket_report_flags_the_verdict_clearly(
+    tmp_path: Path, profit_factor: float, banner: str
+) -> None:
+    result = run_basket(small_basket(tmp_path), tmp_path, "binance", "4h")
+    verdict = evaluate_go_no_go(make_metrics(profit_factor, 0.05))
+
+    report = format_basket_report(replace(result, verdict=verdict))
+
+    assert f"VERDICT: {banner}" in report
+    assert "BTC" in report and "ETH" in report
+
+
+@pytest.mark.parametrize(("profit_factor", "exit_code"), [(5.0, 0), (0.1, 1)])
+def test_basket_command_exit_code_reflects_the_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profit_factor: float, exit_code: int
+) -> None:
+    entries = small_basket(tmp_path)
+    monkeypatch.setattr(backtest, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(backtest, "BASKET_SUITE", entries)
+    monkeypatch.setattr(
+        backtest,
+        "evaluate_go_no_go",
+        lambda _: GoNoGo(passed=exit_code == 0, failures=() if exit_code == 0 else ("failed",)),
+    )
+    monkeypatch.setattr("sys.argv", ["backtest", "--basket"])
+
+    with pytest.raises(SystemExit) as raised:
+        backtest.main()
+
+    assert raised.value.code == exit_code

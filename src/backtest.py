@@ -4,7 +4,7 @@ import argparse
 import math
 from collections.abc import Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +13,8 @@ import pandas as pd
 from src.config import BacktestConfig, RiskConfig, load_settings
 from src.database import RiskStateStore
 from src.exchange import (
+    BASKET_START,
+    BASKET_SYMBOLS,
     DATA_DIR,
     DEFAULT_PERPETUAL_SYMBOL,
     FUNDING_FILE_LABEL,
@@ -91,6 +93,28 @@ ROBUSTNESS_SUITE = (
     SuiteEntry("ETH 2 years", "ETH/USDT:USDT", TWO_YEAR_START, SUITE_END),
     SuiteEntry("SOL 2 years", "SOL/USDT:USDT", TWO_YEAR_START, SUITE_END),
 )
+
+
+BASKET_SUITE = tuple(
+    SuiteEntry(symbol.split("/")[0], symbol, BASKET_START, SUITE_END) for symbol in BASKET_SYMBOLS
+)
+MIN_BASKET_PROFIT_FACTOR = 1.2
+MAX_BASKET_DRAWDOWN = 0.10
+
+
+@dataclass(frozen=True)
+class GoNoGo:
+    passed: bool
+    failures: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class BasketResult:
+    rows: list[SuiteRow]
+    shared_equity: pd.Series
+    metrics: Metrics
+    peak_exposure: float
+    verdict: GoNoGo
 
 
 @dataclass
@@ -427,10 +451,104 @@ def run_suite(
     return rows
 
 
+def shared_account_equity(curves: Sequence[pd.Series], capital: float) -> pd.Series:
+    """Sum each asset's profit and loss on one account, flat outside its trading history."""
+    index = curves[0].index
+    for curve in curves[1:]:
+        index = index.union(curve.index)
+    profit_and_loss = [
+        (curve - capital).reindex(index).ffill().fillna(0.0) for curve in curves
+    ]
+    return capital + sum(profit_and_loss[1:], profit_and_loss[0])
+
+
+def peak_gross_exposure(trades: Sequence[Trade], capital: float) -> float:
+    """Largest total notional held at once, as a multiple of `capital`."""
+    # Exits sort first at equal times, because a reversal never holds both positions.
+    events = sorted(
+        event
+        for trade in trades
+        for event in (
+            (trade.entry_time, 1, trade.quantity * trade.entry_price),
+            (trade.exit_time, 0, -trade.quantity * trade.entry_price),
+        )
+    )
+    exposure = 0.0
+    peak = 0.0
+    for _, _, notional in events:
+        exposure += notional
+        peak = max(peak, exposure)
+    return peak / capital
+
+
+def evaluate_go_no_go(metrics: Metrics) -> GoNoGo:
+    """Apply the acceptance criteria fixed before the basket was run. NaN never passes."""
+    failures = []
+    if not metrics.profit_factor > MIN_BASKET_PROFIT_FACTOR:
+        failures.append(
+            f"profit factor {metrics.profit_factor:.2f} is not above {MIN_BASKET_PROFIT_FACTOR:.2f}"
+        )
+    if not metrics.max_drawdown < MAX_BASKET_DRAWDOWN:
+        failures.append(
+            f"max drawdown {metrics.max_drawdown:.2%} is not below {MAX_BASKET_DRAWDOWN:.2%}"
+        )
+    return GoNoGo(passed=not failures, failures=tuple(failures))
+
+
+def run_basket(
+    entries: Sequence[SuiteEntry], data_dir: Path, exchange_id: str, timeframe: str
+) -> BasketResult:
+    rows = run_suite(entries, data_dir, exchange_id, timeframe)
+    capital = BacktestConfig().initial_capital
+    shared_equity = shared_account_equity(
+        [row.result.equity_curve for row in rows], capital
+    )
+    trades = [trade for row in rows for trade in row.result.trades]
+    metrics = compute_metrics(shared_equity, [trade.net_pnl for trade in trades])
+    return BasketResult(
+        rows=rows,
+        shared_equity=shared_equity,
+        metrics=metrics,
+        peak_exposure=peak_gross_exposure(trades, capital),
+        verdict=evaluate_go_no_go(metrics),
+    )
+
+
+def format_basket_report(basket: BasketResult) -> str:
+    metrics = basket.metrics
+    trades = [trade for row in basket.rows for trade in row.result.trades]
+    profitable = sum(row.result.equity_curve.iloc[-1] > BacktestConfig().initial_capital for row in basket.rows)
+    lines = [
+        "AGGREGATE (one shared account, every asset at the full risk per trade)",
+        f"Assets:             {len(basket.rows)} ({profitable} profitable)",
+        f"Period:             {basket.shared_equity.index[0]:%Y-%m-%d} to "
+        f"{basket.shared_equity.index[-1]:%Y-%m-%d}",
+        f"Trades:             {len(trades)}",
+        f"Final equity:       {basket.shared_equity.iloc[-1]:,.2f}",
+        f"CAGR:               {metrics.cagr:.2%}",
+        f"Sharpe ratio:       {metrics.sharpe:.2f}",
+        f"Max drawdown:       {metrics.max_drawdown:.2%}",
+        f"Profit factor:      {metrics.profit_factor:.2f}",
+        f"Win rate:           {metrics.win_rate:.1%}",
+        f"Friction paid:      {sum(trade.friction_paid for trade in trades):,.2f}",
+        f"Funding paid:       {sum(trade.funding_paid for trade in trades):,.2f}",
+        f"Peak gross exposure: {basket.peak_exposure:.2f}x",
+        "",
+        "PER ASSET",
+        format_comparison(basket.rows),
+        "",
+        f"Criteria: profit factor > {MIN_BASKET_PROFIT_FACTOR:.2f} and "
+        f"max drawdown < {MAX_BASKET_DRAWDOWN:.2%}",
+    ]
+    lines.extend(f"  FAILED: {failure}" for failure in basket.verdict.failures)
+    lines.append(f"VERDICT: {'GO' if basket.verdict.passed else 'NO-GO'}")
+    return "\n".join(lines)
+
+
 def format_comparison(rows: Sequence[SuiteRow]) -> str:
     header = (
         f"{'Dataset':<16}{'Bars':>7}{'Miss':>5}{'Trades':>7}{'CAGR':>9}{'Sharpe':>8}{'MaxDD':>8}"
-        f"{'PF':>7}{'WinRate':>9}{'B&H CAGR':>10}{'B&H DD':>8}  Halt"
+        f"{'PF':>7}{'WinRate':>9}{'B&H CAGR':>10}{'B&H DD':>8}  {'First':<11}{'Last':<11}Halt"
     )
     lines = [header]
     for row in rows:
@@ -442,7 +560,8 @@ def format_comparison(rows: Sequence[SuiteRow]) -> str:
             f"{row.label:<16}{len(row.ohlc):>7}{row.missing_bars:>5}{len(row.result.trades):>7}"
             f"{metrics.cagr:>9.2%}{metrics.sharpe:>8.2f}{metrics.max_drawdown:>8.2%}"
             f"{metrics.profit_factor:>7.2f}{metrics.win_rate:>9.1%}"
-            f"{row.buy_and_hold.cagr:>10.2%}{row.buy_and_hold.max_drawdown:>8.2%}  {halt}"
+            f"{row.buy_and_hold.cagr:>10.2%}{row.buy_and_hold.max_drawdown:>8.2%}  "
+            f"{row.ohlc.index[0]:%Y-%m-%d} {row.ohlc.index[-1]:%Y-%m-%d} {halt}"
         )
     return "\n".join(lines)
 
@@ -478,7 +597,18 @@ def main() -> None:
     parser.add_argument(
         "--suite", action="store_true", help="run the robustness suite with default parameters"
     )
+    parser.add_argument(
+        "--basket", action="store_true", help="run the basket test and its go/no-go criteria"
+    )
     arguments = parser.parse_args()
+
+    if arguments.basket:
+        try:
+            basket = run_basket(BASKET_SUITE, DATA_DIR, arguments.exchange, arguments.timeframe)
+        except FileNotFoundError as error:
+            parser.error(str(error))
+        print(format_basket_report(basket))
+        raise SystemExit(0 if basket.verdict.passed else 1)
 
     if arguments.suite:
         try:

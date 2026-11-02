@@ -16,6 +16,16 @@ T = TypeVar("T")
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DEFAULT_PERPETUAL_SYMBOL = "BTC/USDT:USDT"
+BASKET_START = "2020-01-01"
+# Fixed before any basket result was seen. FTT, XEM and ALPHA are delisted and stay in on purpose,
+# because a basket of survivors alone would flatter the strategy.
+BASKET_SYMBOLS = tuple(
+    f"{coin}/USDT:USDT"
+    for coin in (
+        "BTC", "ETH", "SOL", "ADA", "XRP", "AVAX", "LINK", "DOT", "BNB", "POL",
+        "LTC", "DOGE", "ATOM", "FIL", "UNI", "FTT", "XEM", "ALPHA",
+    )
+)
 FUNDING_FILE_LABEL = "funding"
 OHLCV_COLUMNS = ["timestamp", "open", "high", "low", "close", "volume"]
 UNIX_EPOCH = pd.Timestamp(0, unit="s", tz="UTC")
@@ -225,6 +235,27 @@ def resolve_since_ms(since: str | None, days: int, now_ms: int) -> int:
     return int((pd.Timestamp(since, tz="UTC") - UNIX_EPOCH) / pd.Timedelta(milliseconds=1))
 
 
+def download_market(
+    exchange: Any, exchange_id: str, symbol: str, timeframe: str, since_ms: int, until_ms: int
+) -> None:
+    require_perpetual(exchange, symbol)
+    frame = fetch_ohlcv_history(exchange, symbol, timeframe, since_ms, until_ms)
+    if frame.empty:
+        raise SystemExit(f"no candles returned for {symbol}")
+    path = history_path(DATA_DIR, exchange_id, symbol, timeframe)
+    save_ohlcv(frame, path)
+    print(f"{symbol}: saved {len(frame)} candles to {path}")
+    print(f"  range: {frame.index[0]} to {frame.index[-1]}")
+    print(f"  missing bars: {len(find_missing_bars(frame, timeframe))}")
+
+    rates = fetch_funding_history(exchange, symbol, since_ms, until_ms)
+    if rates.empty:
+        raise SystemExit(f"no funding rates returned for {symbol}")
+    funding_file = history_path(DATA_DIR, exchange_id, symbol, FUNDING_FILE_LABEL)
+    save_funding(rates, funding_file)
+    print(f"  saved {len(rates)} funding rates to {funding_file}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Download perpetual futures OHLCV and funding history to the local cache."
@@ -234,30 +265,23 @@ def main() -> None:
     parser.add_argument("--timeframe", default="4h")
     parser.add_argument("--days", type=int, default=730)
     parser.add_argument("--since", help="start date, e.g. 2020-01-01; overrides --days")
+    parser.add_argument("--basket", action="store_true", help="download every basket market")
     arguments = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
 
     exchange = create_exchange(arguments.exchange)
-    require_perpetual(exchange, arguments.symbol)
     until_ms = int(exchange.milliseconds())
+    if arguments.basket:
+        since_ms = resolve_since_ms(BASKET_START, arguments.days, until_ms)
+        for symbol in BASKET_SYMBOLS:
+            download_market(
+                exchange, arguments.exchange, symbol, arguments.timeframe, since_ms, until_ms
+            )
+        return
     since_ms = resolve_since_ms(arguments.since, arguments.days, until_ms)
-    frame = fetch_ohlcv_history(exchange, arguments.symbol, arguments.timeframe, since_ms, until_ms)
-    if frame.empty:
-        raise SystemExit(f"no candles returned for {arguments.symbol}")
-
-    path = history_path(DATA_DIR, arguments.exchange, arguments.symbol, arguments.timeframe)
-    save_ohlcv(frame, path)
-    print(f"Saved {len(frame)} candles to {path}")
-    print(f"Range: {frame.index[0]} to {frame.index[-1]}")
-    print(f"Missing bars: {len(find_missing_bars(frame, arguments.timeframe))}")
-
-    rates = fetch_funding_history(exchange, arguments.symbol, since_ms, until_ms)
-    if rates.empty:
-        raise SystemExit(f"no funding rates returned for {arguments.symbol}")
-    funding_file = history_path(DATA_DIR, arguments.exchange, arguments.symbol, FUNDING_FILE_LABEL)
-    save_funding(rates, funding_file)
-    print(f"Saved {len(rates)} funding rates to {funding_file}")
-    print(f"Funding range: {rates.index[0]} to {rates.index[-1]}")
+    download_market(
+        exchange, arguments.exchange, arguments.symbol, arguments.timeframe, since_ms, until_ms
+    )
 
 
 if __name__ == "__main__":
