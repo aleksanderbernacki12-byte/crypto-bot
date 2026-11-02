@@ -34,8 +34,7 @@ class BacktestConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     initial_capital: float = Field(default=10_000.0, gt=0, allow_inf_nan=False)
-    friction_rate: float = Field(default=0.0015, ge=0, lt=1, allow_inf_nan=False)
-    funding_rate_per_bar: float = Field(default=0.0, allow_inf_nan=False)
+    friction_rate: float = Field(default=0.0010, ge=0, lt=1, allow_inf_nan=False)
     atr_period: int = Field(default=14, gt=0)
 
 

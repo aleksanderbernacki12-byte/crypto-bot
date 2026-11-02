@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.indicators import atr, ema, rsi, sma
+from src.indicators import atr, ema, prior_highest, prior_lowest, rsi, sma
 
 
 def make_ohlc(rows: int = 300, seed: int = 7) -> pd.DataFrame:
@@ -25,6 +25,8 @@ INDICATORS = {
     "ema": lambda frame: ema(frame["close"], 20),
     "rsi": lambda frame: rsi(frame["close"], 14),
     "atr": lambda frame: atr(frame["high"], frame["low"], frame["close"], 14),
+    "prior_highest": lambda frame: prior_highest(frame["high"], 20),
+    "prior_lowest": lambda frame: prior_lowest(frame["low"], 20),
 }
 
 
@@ -94,6 +96,17 @@ def test_atr_uses_previous_close_for_gaps() -> None:
     assert result.iloc[2] == pytest.approx(3.75)
 
 
+def test_prior_highest_excludes_the_current_bar() -> None:
+    result = prior_highest(pd.Series([1.0, 5.0, 2.0, 9.0, 3.0]), 2)
+    assert result.isna().tolist() == [True, True, False, False, False]
+    assert result.iloc[2:].tolist() == [5.0, 5.0, 9.0]
+
+
+def test_prior_lowest_excludes_the_current_bar() -> None:
+    result = prior_lowest(pd.Series([5.0, 1.0, 4.0, 0.5, 3.0]), 2)
+    assert result.iloc[2:].tolist() == [1.0, 1.0, 0.5]
+
+
 @pytest.mark.parametrize("period", [0, -1])
 def test_indicators_reject_non_positive_period(period: int) -> None:
     series = pd.Series([1.0, 2.0, 3.0])
@@ -102,6 +115,8 @@ def test_indicators_reject_non_positive_period(period: int) -> None:
         lambda: ema(series, period),
         lambda: rsi(series, period),
         lambda: atr(series, series, series, period),
+        lambda: prior_highest(series, period),
+        lambda: prior_lowest(series, period),
     ):
         with pytest.raises(ValueError):
             call()

@@ -1,12 +1,12 @@
 """Pre-trade risk engine: position sizing, ATR stops and the two-tier kill switch."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from enum import Enum
 
 from src.config import RiskConfig
-from src.database import KillSwitchStore
+from src.database import AccountSnapshot, RiskStateStore
 
 
 class Side(str, Enum):
@@ -17,8 +17,6 @@ class Side(str, Enum):
 @dataclass(frozen=True)
 class AccountState:
     equity: float
-    peak_equity: float
-    day_start_equity: float
     as_of: datetime
 
 
@@ -45,11 +43,9 @@ def _utc_day(moment: datetime) -> date:
 
 
 class RiskManager:
-    def __init__(self, config: RiskConfig, kill_switch_store: KillSwitchStore) -> None:
+    def __init__(self, config: RiskConfig, state_store: RiskStateStore) -> None:
         self._config = config
-        self._store = kill_switch_store
-        self._daily_halt_day: date | None = None
-        self._daily_halt_reason: str | None = None
+        self._store = state_store
         self.daily_halts_tripped = 0
 
     def stop_price(self, side: Side, entry_price: float, atr_value: float) -> float:
@@ -57,7 +53,7 @@ class RiskManager:
         return entry_price - distance if side is Side.LONG else entry_price + distance
 
     def kill_switch_reason(self, account: AccountState) -> str | None:
-        """Return why trading is halted.
+        """Return why trading is halted, tracking the persisted peak and daily open equity.
 
         Max drawdown trips the hard switch, which persists until reset in SQLite. Max daily
         loss halts trading only for the rest of the UTC day.
@@ -66,30 +62,40 @@ class RiskManager:
         hard_reason = self._store.active_reason()
         if hard_reason is not None:
             return hard_reason
-        if not all(
-            _is_positive_number(value)
-            for value in (account.equity, account.peak_equity, account.day_start_equity)
-        ):
+        if not _is_positive_number(account.equity):
             return "invalid account state"
 
-        drawdown = (account.peak_equity - account.equity) / account.peak_equity
+        snapshot = self._roll_forward(account.equity, day)
+        high_water_mark = snapshot.high_water_mark or account.equity
+        drawdown = (high_water_mark - account.equity) / high_water_mark
         if drawdown >= self._config.max_drawdown:
             reason = f"max drawdown breached: {drawdown:.2%}"
             self._store.trip(reason, account.as_of)
             return reason
 
-        if self._daily_halt_day == day:
-            return self._daily_halt_reason
-        self._daily_halt_day = None
-        self._daily_halt_reason = None
-
-        daily_loss = (account.day_start_equity - account.equity) / account.day_start_equity
+        if snapshot.daily_halt_reason is not None:
+            return snapshot.daily_halt_reason
+        daily_loss = (snapshot.daily_open_equity - account.equity) / snapshot.daily_open_equity
         if daily_loss >= self._config.max_daily_loss:
-            self._daily_halt_day = day
-            self._daily_halt_reason = f"max daily loss breached: {daily_loss:.2%}"
+            reason = f"max daily loss breached: {daily_loss:.2%}"
+            self._store.save_account_snapshot(replace(snapshot, daily_halt_reason=reason))
             self.daily_halts_tripped += 1
-            return self._daily_halt_reason
+            return reason
         return None
+
+    def _roll_forward(self, equity: float, day: date) -> AccountSnapshot:
+        stored = self._store.load_account_snapshot()
+        if stored is None:
+            snapshot = AccountSnapshot(equity, equity, day, None)
+        else:
+            snapshot = replace(stored, high_water_mark=max(stored.high_water_mark or equity, equity))
+            if day > stored.daily_open_day:
+                snapshot = replace(
+                    snapshot, daily_open_equity=equity, daily_open_day=day, daily_halt_reason=None
+                )
+        if snapshot != stored:
+            self._store.save_account_snapshot(snapshot)
+        return snapshot
 
     def evaluate_entry(
         self, side: Side, entry_price: float, atr_value: float, account: AccountState

@@ -5,18 +5,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.backtest import (
-    compute_metrics,
-    make_dummy_ohlc,
-    run_backtest,
-    sma_crossover_signals,
-)
+from src.backtest import compute_metrics, make_dummy_ohlc, run_backtest
 from src.config import BacktestConfig, RiskConfig
 from src.risk_manager import Side
+from src.strategy import Signal, generate_signals
 
 RISK = RiskConfig()
 # With the frame below ATR(2) is 2, so a 2x stop is 4 away, and 1% risk on 10k sizes to 25 units.
-CONFIG = BacktestConfig(atr_period=2)
+CONFIG = BacktestConfig(atr_period=2, friction_rate=0.0015)
 
 
 def make_frame(
@@ -34,8 +30,10 @@ def make_frame(
     return frame
 
 
-def make_signals(frame: pd.DataFrame, values: list[int]) -> pd.Series:
-    return pd.Series(values, index=frame.index)
+def make_signals(frame: pd.DataFrame, target_positions: list[int]) -> pd.Series:
+    """Express the wanted position per bar: 1 long, -1 short, 0 flat."""
+    by_target = {1: Signal.LONG, -1: Signal.SHORT, 0: Signal.EXIT}
+    return pd.Series([by_target[target] for target in target_positions], index=frame.index)
 
 
 def test_friction_is_charged_on_both_entry_and_exit() -> None:
@@ -83,19 +81,55 @@ def test_zero_friction_leaves_a_flat_trade_at_break_even() -> None:
     assert result.equity_curve.iloc[-1] == pytest.approx(10_000.0)
 
 
-def test_default_friction_is_fifteen_basis_points() -> None:
-    assert BacktestConfig().friction_rate == 0.0015
+def test_default_friction_is_ten_basis_points_per_side() -> None:
+    assert BacktestConfig().friction_rate == 0.0010
 
 
-def test_funding_is_charged_per_held_bar() -> None:
+def funding_at(frame: pd.DataFrame, bars: list[int], rate: float, jitter_ms: int = 0) -> pd.Series:
+    times = frame.index[bars] + pd.Timedelta(milliseconds=jitter_ms)
+    return pd.Series([rate] * len(bars), index=times)
+
+
+def test_funding_is_charged_only_for_events_while_the_position_is_held() -> None:
     frame = make_frame([100.0] * 7)
     signals = make_signals(frame, [0, 0, 1, 1, 0, 0, 0])
-    config = BacktestConfig(atr_period=2, funding_rate_per_bar=0.0001)
+    # Held from the open of bar 3 to the open of bar 5: the event at 3 predates the entry.
+    funding = funding_at(frame, [3, 4, 5, 6], 0.0001)
 
-    result = run_backtest(frame, signals, RISK, config)
+    result = run_backtest(frame, signals, RISK, CONFIG, funding)
 
     assert result.trades[0].funding_paid == pytest.approx(2 * 2_500 * 0.0001)
     assert result.equity_curve.iloc[-1] == pytest.approx(9_992.0)
+
+
+def test_short_receives_positive_funding() -> None:
+    frame = make_frame([100.0] * 7)
+    signals = make_signals(frame, [0, 0, -1, -1, 0, 0, 0])
+
+    result = run_backtest(frame, signals, RISK, CONFIG, funding_at(frame, [4, 5], 0.0001))
+
+    assert result.trades[0].funding_paid == pytest.approx(-0.5)
+    assert result.equity_curve.iloc[-1] == pytest.approx(9_993.0)
+
+
+def test_funding_with_exchange_timestamp_jitter_is_still_charged() -> None:
+    frame = make_frame([100.0] * 7)
+    signals = make_signals(frame, [0, 0, 1, 1, 0, 0, 0])
+
+    result = run_backtest(frame, signals, RISK, CONFIG, funding_at(frame, [4], 0.0001, jitter_ms=5))
+
+    assert result.trades[0].funding_paid == pytest.approx(0.25)
+
+
+def test_trade_pnl_reconciles_with_equity_including_funding() -> None:
+    frame = make_dummy_ohlc(days=300, timeframe="4h", seed=9)
+    funding = pd.Series(0.0001, index=frame.index[::2])
+    result = run_backtest(frame, generate_signals(frame), RISK, BacktestConfig(), funding)
+
+    assert result.trades
+    assert result.equity_curve.iloc[-1] == pytest.approx(
+        10_000.0 + sum(trade.net_pnl for trade in result.trades)
+    )
 
 
 def test_signal_executes_at_next_bar_open() -> None:
@@ -110,7 +144,7 @@ def test_signal_executes_at_next_bar_open() -> None:
 
 def test_engine_has_no_look_ahead() -> None:
     frame = make_dummy_ohlc(days=120, timeframe="4h", seed=3)
-    signals = sma_crossover_signals(frame["close"])
+    signals = generate_signals(frame)
     full = run_backtest(frame, signals, RISK, BacktestConfig())
 
     cutoff = 400
@@ -159,11 +193,40 @@ def test_short_stop_fills_at_stop_price() -> None:
     assert trade.exit_price == 104.0
 
 
-def test_stopped_out_position_is_not_reentered_until_signal_changes() -> None:
+def test_stopped_out_position_stays_flat_on_hold() -> None:
+    frame = make_frame([100.0] * 8, lows=[99.0, 99.0, 99.0, 99.0, 95.0, 99.0, 99.0, 99.0])
+    signals = pd.Series(Signal.HOLD, index=frame.index)
+    signals.iloc[2] = Signal.LONG
+
+    assert len(run_backtest(frame, signals, RISK, CONFIG).trades) == 1
+
+
+def test_new_entry_signal_reenters_after_a_stop() -> None:
     frame = make_frame([100.0] * 8, lows=[99.0, 99.0, 99.0, 99.0, 95.0, 99.0, 99.0, 99.0])
     signals = make_signals(frame, [0, 0, 1, 1, 1, 1, 1, 1])
 
-    assert len(run_backtest(frame, signals, RISK, CONFIG).trades) == 1
+    trades = run_backtest(frame, signals, RISK, CONFIG).trades
+
+    assert [trade.exit_reason for trade in trades] == ["stop", "end_of_data"]
+    assert trades[1].entry_time == frame.index[5]
+
+
+def test_hold_keeps_an_open_position() -> None:
+    frame = make_frame([100.0] * 6)
+    signals = pd.Series(Signal.HOLD, index=frame.index)
+    signals.iloc[2] = Signal.LONG
+
+    trade = run_backtest(frame, signals, RISK, CONFIG).trades[0]
+
+    assert trade.exit_reason == "end_of_data"
+
+
+def test_same_direction_signal_does_not_add_to_a_position() -> None:
+    frame = make_frame([100.0] * 6)
+
+    trades = run_backtest(frame, make_signals(frame, [0, 0, 1, 1, 1, 1]), RISK, CONFIG).trades
+
+    assert len(trades) == 1
 
 
 def test_signal_reversal_closes_and_opens_at_the_same_open() -> None:
@@ -205,20 +268,38 @@ def test_kill_switch_stops_trading_after_max_drawdown() -> None:
     assert len(result.trades) == 1
     assert result.halt_reason is not None
     assert "drawdown" in result.halt_reason
-    assert result.rejected_entries == 1
+    assert result.trades[0].exit_time == frame.index[4]
+    assert result.trades[0].exit_reason == "kill_switch"
+    # The held LONG at bar 4 and the new signals at bars 7 and 8 are all refused.
+    assert result.rejected_entries == 3
 
 
-def test_kill_switch_flattens_an_open_position_at_next_open() -> None:
+def test_kill_switch_flattens_at_the_open_that_reveals_the_breach() -> None:
     # The fall to 60 stays above the wide stop at 40 but breaches the daily loss limit,
     # so only the kill switch can close this position.
     risk = RiskConfig(risk_per_trade=0.10, atr_stop_multiplier=30.0)
     frame = make_frame([100.0, 100.0, 100.0, 100.0, 60.0, 60.0, 60.0])
-    signals = make_signals(frame, [0, 0, 1, 1, 1, 1, 1])
+    signals = pd.Series(Signal.HOLD, index=frame.index)
+    signals.iloc[2] = Signal.LONG
 
     trade = run_backtest(frame, signals, risk, CONFIG).trades[0]
 
     assert trade.exit_reason == "kill_switch"
-    assert trade.exit_time == frame.index[5]
+    assert trade.exit_time == frame.index[4]
+
+
+def test_breach_on_the_last_close_of_the_day_still_flattens_at_midnight() -> None:
+    risk = RiskConfig(risk_per_trade=0.10, atr_stop_multiplier=30.0)
+    frame = make_frame([100.0] * 6 + [60.0] * 2)
+    frame.loc[frame.index[5], "close"] = 60.0
+    frame.loc[frame.index[5], "low"] = 59.0
+    signals = pd.Series(Signal.HOLD, index=frame.index)
+    signals.iloc[2] = Signal.LONG
+
+    trade = run_backtest(frame, signals, risk, CONFIG).trades[0]
+
+    assert trade.exit_reason == "kill_switch"
+    assert trade.exit_time == frame.index[6]
 
 
 def test_metrics_cagr_over_two_years() -> None:
@@ -276,7 +357,7 @@ def test_dummy_data_is_reproducible_and_internally_consistent() -> None:
 
 def test_friction_lowers_the_result_on_identical_trades() -> None:
     frame = make_dummy_ohlc(days=120, timeframe="4h", seed=5)
-    signals = sma_crossover_signals(frame["close"])
+    signals = generate_signals(frame)
     # A wider daily limit keeps both runs trading, so the signals and exits line up.
     loose = RiskConfig(max_daily_loss=0.10)
 
@@ -302,20 +383,21 @@ def test_misaligned_signals_are_rejected() -> None:
 def test_unknown_signal_value_is_rejected() -> None:
     frame = make_frame([100.0] * 3)
     with pytest.raises(ValueError):
-        run_backtest(frame, make_signals(frame, [0, 2, 0]), RISK, CONFIG)
+        run_backtest(frame, pd.Series([0, 9, 0], index=frame.index), RISK, CONFIG)
 
 
 def test_daily_halt_lifts_at_midnight_and_trading_resumes() -> None:
     # Six 4h bars per day. The gap to 88 costs 25 units about 3%: a daily breach, not a hard one.
     frame = make_frame([100.0] * 4 + [88.0] * 8)
-    signals = make_signals(frame, [0, 0, 1, 1, -1, -1, -1, 0, 1, 1, 1, 1])
+    signals = make_signals(frame, [0, 0, 1, 1, -1, 0, 0, 0, 1, 1, 1, 1])
 
     result = run_backtest(frame, signals, RISK, CONFIG)
 
     assert result.daily_halts == 1
-    assert result.rejected_entries == 1
+    # Both same-day attempts, at bars 4 and 5, are refused.
+    assert result.rejected_entries == 2
     assert result.halt_reason is None
-    assert result.trades[0].exit_reason == "stop"
+    assert result.trades[0].exit_reason == "kill_switch"
     assert result.trades[1].entry_time == frame.index[9]
 
 

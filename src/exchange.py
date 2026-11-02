@@ -5,20 +5,36 @@ import logging
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 import ccxt
 import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+T = TypeVar("T")
+
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+DEFAULT_PERPETUAL_SYMBOL = "BTC/USDT:USDT"
+FUNDING_FILE_LABEL = "funding"
 OHLCV_COLUMNS = ["timestamp", "open", "high", "low", "close", "volume"]
 UNIX_EPOCH = pd.Timestamp(0, unit="s", tz="UTC")
 
 
 class OhlcvSource(Protocol):
     def fetch_ohlcv(self, symbol: str, timeframe: str, since: int, limit: int) -> list[list[float]]: ...
+
+
+class FundingSource(Protocol):
+    def fetch_funding_rate_history(
+        self, symbol: str, since: int, limit: int
+    ) -> list[dict[str, Any]]: ...
+
+
+class MarketSource(Protocol):
+    def load_markets(self) -> Any: ...
+
+    def market(self, symbol: str) -> Any: ...
 
 
 def create_exchange(
@@ -38,23 +54,25 @@ def create_exchange(
     return exchange
 
 
-def _fetch_page_with_retries(
-    exchange: OhlcvSource,
-    symbol: str,
-    timeframe: str,
-    since: int,
-    page_limit: int,
+def require_perpetual(exchange: MarketSource, symbol: str) -> None:
+    exchange.load_markets()
+    if not exchange.market(symbol).get("swap"):
+        raise ValueError(f"{symbol} is not a perpetual futures market")
+
+
+def _call_with_retries(
+    fetch_page: Callable[[], T],
     max_retries: int,
     sleep: Callable[[float], None],
-) -> list[list[float]]:
+) -> T:
     for attempt in range(max_retries + 1):
         try:
-            return exchange.fetch_ohlcv(symbol, timeframe, since, page_limit)
+            return fetch_page()
         except ccxt.NetworkError as error:
             if attempt == max_retries:
                 raise
             delay = 2.0**attempt
-            logger.warning("OHLCV fetch failed (%s), retrying in %.0fs", error, delay)
+            logger.warning("Exchange request failed (%s), retrying in %.0fs", error, delay)
             sleep(delay)
     raise AssertionError("unreachable: the final attempt returns or raises")
 
@@ -95,8 +113,11 @@ def fetch_ohlcv_history(
 
     # Only an empty page ends the loop: venues may cap pages below the requested limit.
     while since < until_ms:
-        page = _fetch_page_with_retries(
-            exchange, symbol, timeframe, since, page_limit, max_retries, sleep
+        page_start = since
+        page = _call_with_retries(
+            lambda: exchange.fetch_ohlcv(symbol, timeframe, page_start, page_limit),
+            max_retries,
+            sleep,
         )
         if not page:
             break
@@ -113,9 +134,53 @@ def fetch_ohlcv_history(
     return _candles_to_frame([candles_by_time[key] for key in sorted(candles_by_time)])
 
 
+def fetch_funding_history(
+    exchange: FundingSource,
+    symbol: str,
+    since_ms: int,
+    until_ms: int,
+    page_limit: int = 1000,
+    max_retries: int = 5,
+    sleep: Callable[[float], None] = time.sleep,
+) -> pd.Series:
+    """Download all funding rates in [since_ms, until_ms), one exchange page at a time."""
+    rates_by_time: dict[int, float] = {}
+    since = since_ms
+
+    while since < until_ms:
+        page_start = since
+        page = _call_with_retries(
+            lambda: exchange.fetch_funding_rate_history(symbol, page_start, page_limit),
+            max_retries,
+            sleep,
+        )
+        if not page:
+            break
+        last_time = int(page[-1]["timestamp"])
+        if last_time < since:
+            raise ValueError(f"exchange returned no new funding rates after {since}")
+        for event in page:
+            event_time = int(event["timestamp"])
+            if since_ms <= event_time < until_ms:
+                rates_by_time[event_time] = float(event["fundingRate"])
+        since = last_time + 1
+
+    times = sorted(rates_by_time)
+    return pd.Series(
+        [rates_by_time[time_ms] for time_ms in times],
+        index=pd.DatetimeIndex(pd.to_datetime(times, unit="ms", utc=True), name="timestamp"),
+        name="funding_rate",
+        dtype=float,
+    )
+
+
 def find_missing_bars(frame: pd.DataFrame, timeframe: str) -> list[pd.Timestamp]:
     expected = pd.date_range(frame.index[0], frame.index[-1], freq=pd.Timedelta(timeframe))
     return list(expected.difference(frame.index))
+
+
+def _epoch_milliseconds(index: pd.Index) -> pd.Index:
+    return pd.Index((index - UNIX_EPOCH) // pd.Timedelta(milliseconds=1), name="timestamp")
 
 
 def history_path(data_dir: Path, exchange_id: str, symbol: str, timeframe: str) -> Path:
@@ -126,7 +191,7 @@ def history_path(data_dir: Path, exchange_id: str, symbol: str, timeframe: str) 
 def save_ohlcv(frame: pd.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     output = frame.copy()
-    output.index = pd.Index((frame.index - UNIX_EPOCH) // pd.Timedelta(milliseconds=1), name="timestamp")
+    output.index = _epoch_milliseconds(frame.index)
     # Writing beside the target and renaming keeps an interrupted download from corrupting the cache.
     temporary_path = path.with_name(f"{path.name}.tmp")
     output.to_csv(temporary_path)
@@ -139,16 +204,34 @@ def load_ohlcv(path: Path) -> pd.DataFrame:
     return frame.astype(float)
 
 
+def save_funding(rates: pd.Series, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    output = rates.copy()
+    output.index = _epoch_milliseconds(rates.index)
+    temporary_path = path.with_name(f"{path.name}.tmp")
+    output.to_csv(temporary_path)
+    temporary_path.replace(path)
+
+
+def load_funding(path: Path) -> pd.Series:
+    rates = pd.read_csv(path, index_col="timestamp")["funding_rate"].astype(float)
+    rates.index = pd.DatetimeIndex(pd.to_datetime(rates.index, unit="ms", utc=True), name="timestamp")
+    return rates
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Download OHLCV history to the local cache.")
+    parser = argparse.ArgumentParser(
+        description="Download perpetual futures OHLCV and funding history to the local cache."
+    )
     parser.add_argument("--exchange", default="binance")
-    parser.add_argument("--symbol", default="BTC/USDT")
+    parser.add_argument("--symbol", default=DEFAULT_PERPETUAL_SYMBOL)
     parser.add_argument("--timeframe", default="4h")
     parser.add_argument("--days", type=int, default=730)
     arguments = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
 
     exchange = create_exchange(arguments.exchange)
+    require_perpetual(exchange, arguments.symbol)
     until_ms = int(exchange.milliseconds())
     since_ms = until_ms - arguments.days * 86_400_000
     frame = fetch_ohlcv_history(exchange, arguments.symbol, arguments.timeframe, since_ms, until_ms)
@@ -160,6 +243,14 @@ def main() -> None:
     print(f"Saved {len(frame)} candles to {path}")
     print(f"Range: {frame.index[0]} to {frame.index[-1]}")
     print(f"Missing bars: {len(find_missing_bars(frame, arguments.timeframe))}")
+
+    rates = fetch_funding_history(exchange, arguments.symbol, since_ms, until_ms)
+    if rates.empty:
+        raise SystemExit(f"no funding rates returned for {arguments.symbol}")
+    funding_file = history_path(DATA_DIR, arguments.exchange, arguments.symbol, FUNDING_FILE_LABEL)
+    save_funding(rates, funding_file)
+    print(f"Saved {len(rates)} funding rates to {funding_file}")
+    print(f"Funding range: {rates.index[0]} to {rates.index[-1]}")
 
 
 if __name__ == "__main__":

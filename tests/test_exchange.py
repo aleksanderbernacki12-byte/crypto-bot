@@ -6,10 +6,14 @@ import pytest
 
 from src.exchange import (
     create_exchange,
+    fetch_funding_history,
     fetch_ohlcv_history,
     find_missing_bars,
     history_path,
+    load_funding,
     load_ohlcv,
+    require_perpetual,
+    save_funding,
     save_ohlcv,
 )
 
@@ -35,6 +39,13 @@ class FakeExchange:
         if self.failures:
             raise self.failures.pop(0)
         return [row for row in self.candles if row[0] >= since][:limit]
+
+    def fetch_funding_rate_history(self, symbol: str, since: int, limit: int) -> list[dict[str, float]]:
+        self.calls.append((since, limit))
+        if self.failures:
+            raise self.failures.pop(0)
+        events = [{"timestamp": row[0], "fundingRate": row[1]} for row in self.candles]
+        return [event for event in events if event["timestamp"] >= since][:limit]
 
 
 def bars(count: int) -> list[list[float]]:
@@ -188,3 +199,78 @@ def test_unknown_exchange_is_rejected() -> None:
 
 def test_exchange_is_created_with_rate_limiting_enabled() -> None:
     assert create_exchange("binance").enableRateLimit is True
+
+
+EIGHT_HOURS_MS = 8 * HOUR_MS
+
+
+def funding_rows(count: int) -> list[list[float]]:
+    # Real venues stamp funding a few milliseconds late, so the rows carry that jitter too.
+    return [[START_MS + index * EIGHT_HOURS_MS + index % 3, 0.0001 * (index + 1)] for index in range(count)]
+
+
+def fetch_funding(exchange: FakeExchange, count: int, **kwargs: int) -> pd.Series:
+    return fetch_funding_history(
+        exchange,
+        "BTC/USDT:USDT",
+        START_MS,
+        START_MS + count * EIGHT_HOURS_MS,
+        sleep=lambda _: None,
+        **kwargs,
+    )
+
+
+def test_funding_history_is_collected_across_pages() -> None:
+    rates = fetch_funding(FakeExchange(funding_rows(25)), 25, page_limit=10)
+
+    assert len(rates) == 25
+    assert rates.index.is_unique and rates.index.is_monotonic_increasing
+    assert rates.iloc[0] == pytest.approx(0.0001)
+    assert rates.iloc[-1] == pytest.approx(0.0025)
+
+
+def test_funding_after_the_end_time_is_dropped() -> None:
+    assert len(fetch_funding(FakeExchange(funding_rows(10)), 4, page_limit=7)) == 4
+
+
+def test_funding_download_retries_transient_errors() -> None:
+    exchange = FakeExchange(funding_rows(3), failures=[ccxt.NetworkError("down")])
+    assert len(fetch_funding(exchange, 3)) == 3
+
+
+def test_stalled_funding_source_cannot_cause_an_endless_loop() -> None:
+    class Stalled(FakeExchange):
+        def fetch_funding_rate_history(self, symbol: str, since: int, limit: int) -> list[dict[str, float]]:
+            return [{"timestamp": START_MS, "fundingRate": 0.0001}]
+
+    with pytest.raises(ValueError):
+        fetch_funding(Stalled([]), 5)
+
+
+def test_saved_funding_loads_back_identically(tmp_path: Path) -> None:
+    rates = fetch_funding(FakeExchange(funding_rows(5)), 5)
+    path = tmp_path / "funding.csv"
+
+    save_funding(rates, path)
+
+    pd.testing.assert_series_equal(load_funding(path), rates, check_exact=True, check_freq=False)
+
+
+class FakeMarkets:
+    def __init__(self, is_swap: bool) -> None:
+        self.is_swap = is_swap
+
+    def load_markets(self) -> dict[str, object]:
+        return {}
+
+    def market(self, symbol: str) -> dict[str, object]:
+        return {"swap": self.is_swap}
+
+
+def test_perpetual_market_is_accepted() -> None:
+    require_perpetual(FakeMarkets(is_swap=True), "BTC/USDT:USDT")
+
+
+def test_spot_market_is_rejected_for_perpetual_history() -> None:
+    with pytest.raises(ValueError):
+        require_perpetual(FakeMarkets(is_swap=False), "BTC/USDT")

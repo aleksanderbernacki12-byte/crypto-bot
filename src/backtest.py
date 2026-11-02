@@ -10,10 +10,19 @@ import numpy as np
 import pandas as pd
 
 from src.config import BacktestConfig, RiskConfig, load_settings
-from src.database import KillSwitchStore
-from src.exchange import DATA_DIR, find_missing_bars, history_path, load_ohlcv
-from src.indicators import atr, sma
+from src.database import RiskStateStore
+from src.exchange import (
+    DATA_DIR,
+    DEFAULT_PERPETUAL_SYMBOL,
+    FUNDING_FILE_LABEL,
+    find_missing_bars,
+    history_path,
+    load_funding,
+    load_ohlcv,
+)
+from src.indicators import atr
 from src.risk_manager import AccountState, RiskManager, Side
+from src.strategy import Signal, generate_signals
 
 REQUIRED_COLUMNS = ("open", "high", "low", "close")
 DAYS_PER_YEAR = 365.25
@@ -67,6 +76,10 @@ class _OpenPosition:
     def direction(self) -> int:
         return 1 if self.side is Side.LONG else -1
 
+    @property
+    def opposite_signal(self) -> Signal:
+        return Signal.SHORT if self.side is Side.LONG else Signal.LONG
+
     def gross_pnl(self, price: float) -> float:
         return self.direction * self.quantity * (price - self.entry_price)
 
@@ -85,8 +98,16 @@ def _validate_inputs(ohlc: pd.DataFrame, signals: pd.Series) -> None:
         raise ValueError("OHLC data needs an increasing DatetimeIndex")
     if not signals.index.equals(ohlc.index):
         raise ValueError("signals must share the OHLC index")
-    if not signals.isin((-1, 0, 1)).all():
-        raise ValueError("signals must only contain -1, 0 or 1")
+    if not signals.isin([signal.value for signal in Signal]).all():
+        raise ValueError("signals must only contain Signal values")
+
+
+def _funding_per_bar(funding_rates: pd.Series | None, index: pd.DatetimeIndex) -> np.ndarray:
+    if funding_rates is None or funding_rates.empty or len(index) < 2:
+        return np.zeros(len(index))
+    # Exchanges stamp funding a few milliseconds late, so events are matched to their bar's start.
+    bar_starts = pd.DatetimeIndex(funding_rates.index).floor(index[1] - index[0])
+    return funding_rates.groupby(bar_starts).sum().reindex(index, fill_value=0.0).to_numpy(dtype=float)
 
 
 def run_backtest(
@@ -94,12 +115,13 @@ def run_backtest(
     signals: pd.Series,
     risk_config: RiskConfig,
     config: BacktestConfig,
+    funding_rates: pd.Series | None = None,
 ) -> BacktestResult:
-    """Simulate `signals` (the position wanted after each bar close) through the risk engine."""
+    """Simulate `signals`, known after each bar close, through the risk engine."""
     _validate_inputs(ohlc, signals)
     # A simulated breach must never trip the persistent live kill switch.
-    with closing(KillSwitchStore(":memory:")) as kill_switch_store:
-        return _simulate(ohlc, signals, RiskManager(risk_config, kill_switch_store), config)
+    with closing(RiskStateStore(":memory:")) as state_store:
+        return _simulate(ohlc, signals, RiskManager(risk_config, state_store), config, funding_rates)
 
 
 def _simulate(
@@ -107,20 +129,17 @@ def _simulate(
     signals: pd.Series,
     risk_manager: RiskManager,
     config: BacktestConfig,
+    funding_rates: pd.Series | None,
 ) -> BacktestResult:
     atr_values = atr(ohlc["high"], ohlc["low"], ohlc["close"], config.atr_period).to_numpy()
     opens, highs, lows, closes = (ohlc[column].to_numpy(dtype=float) for column in REQUIRED_COLUMNS)
-    wanted_positions = signals.to_numpy()
+    bar_signals = signals.to_numpy()
     timestamps = ohlc.index
+    funding_by_bar = _funding_per_bar(funding_rates, pd.DatetimeIndex(timestamps))
 
     cash = config.initial_capital
-    equity = config.initial_capital
-    peak_equity = config.initial_capital
-    day_start_equity = config.initial_capital
-    current_day = None
     position: _OpenPosition | None = None
-    acted_on_signal = 0
-    halt_reason: str | None = None
+    close_halt_reason: str | None = None
     rejected_entries = 0
     trades: list[Trade] = []
     equity_values: list[float] = []
@@ -146,64 +165,58 @@ def _simulate(
         )
 
     for index in range(len(ohlc)):
-        wanted = int(wanted_positions[index - 1]) if index > 0 else 0
-        if index > 0:
-            if position is not None and halt_reason is not None:
-                close_position(position, index, opens[index], "kill_switch")
-                position = None
-            elif position is not None and wanted != acted_on_signal:
-                close_position(position, index, opens[index], "signal")
-                position = None
-
-        # After the exits above, so a breach on the day's last bar still flattens at midnight.
-        day = timestamps[index].normalize()
-        if day != current_day:
-            current_day = day
-            day_start_equity = equity
-
-        if index > 0:
-            if wanted != acted_on_signal and wanted != 0:
-                side = Side.LONG if wanted == 1 else Side.SHORT
-                decision = risk_manager.evaluate_entry(
-                    side,
-                    opens[index],
-                    # The ATR of the bar still forming would leak this bar's range into the stop.
-                    atr_values[index - 1],
-                    AccountState(cash, peak_equity, day_start_equity, timestamps[index]),
-                )
-                if decision.approved and decision.stop_price is not None:
-                    entry_friction = decision.quantity * opens[index] * config.friction_rate
-                    cash -= entry_friction
-                    position = _OpenPosition(
-                        side=side,
-                        entry_time=timestamps[index],
-                        entry_price=opens[index],
-                        quantity=decision.quantity,
-                        stop_price=decision.stop_price,
-                        friction_paid=entry_friction,
-                    )
-                else:
-                    rejected_entries += 1
-            acted_on_signal = wanted
+        bar_open = opens[index]
+        signal = Signal(int(bar_signals[index - 1])) if index > 0 else Signal.HOLD
 
         if position is not None:
-            stop_fill = position.stop_fill(opens[index], highs[index], lows[index])
+            funding = position.direction * position.quantity * bar_open * funding_by_bar[index]
+            cash -= funding
+            position.funding_paid += funding
+
+        open_equity = cash + (position.gross_pnl(bar_open) if position is not None else 0.0)
+        open_halt_reason = risk_manager.kill_switch_reason(
+            AccountState(open_equity, timestamps[index])
+        )
+
+        if position is not None:
+            if close_halt_reason is not None or open_halt_reason is not None:
+                close_position(position, index, bar_open, "kill_switch")
+                position = None
+            elif signal in (Signal.EXIT, position.opposite_signal):
+                close_position(position, index, bar_open, "signal")
+                position = None
+
+        if position is None and signal in (Signal.LONG, Signal.SHORT):
+            side = Side.LONG if signal is Signal.LONG else Side.SHORT
+            decision = risk_manager.evaluate_entry(
+                side,
+                bar_open,
+                # The ATR of the bar still forming would leak this bar's range into the stop.
+                atr_values[index - 1],
+                AccountState(cash, timestamps[index]),
+            )
+            if decision.approved and decision.stop_price is not None:
+                entry_friction = decision.quantity * bar_open * config.friction_rate
+                cash -= entry_friction
+                position = _OpenPosition(
+                    side=side,
+                    entry_time=timestamps[index],
+                    entry_price=bar_open,
+                    quantity=decision.quantity,
+                    stop_price=decision.stop_price,
+                    friction_paid=entry_friction,
+                )
+            else:
+                rejected_entries += 1
+
+        if position is not None:
+            stop_fill = position.stop_fill(bar_open, highs[index], lows[index])
             if stop_fill is not None:
                 close_position(position, index, stop_fill, "stop")
                 position = None
 
-        if position is not None:
-            funding = (
-                position.direction * position.quantity * closes[index] * config.funding_rate_per_bar
-            )
-            cash -= funding
-            position.funding_paid += funding
-
         equity = cash + (position.gross_pnl(closes[index]) if position is not None else 0.0)
-        peak_equity = max(peak_equity, equity)
-        halt_reason = risk_manager.kill_switch_reason(
-            AccountState(equity, peak_equity, day_start_equity, timestamps[index])
-        )
+        close_halt_reason = risk_manager.kill_switch_reason(AccountState(equity, timestamps[index]))
         equity_values.append(equity)
 
     if position is not None:
@@ -215,7 +228,7 @@ def _simulate(
         equity_curve=equity_curve,
         trades=trades,
         metrics=compute_metrics(equity_curve, [trade.net_pnl for trade in trades]),
-        halt_reason=halt_reason,
+        halt_reason=close_halt_reason,
         rejected_entries=rejected_entries,
         daily_halts=risk_manager.daily_halts_tripped,
     )
@@ -277,12 +290,6 @@ def make_dummy_ohlc(days: int, timeframe: str, seed: int) -> pd.DataFrame:
     )
 
 
-def sma_crossover_signals(close: pd.Series, fast: int = 20, slow: int = 50) -> pd.Series:
-    """Placeholder long/short signal for running the engine until strategy.py exists."""
-    spread = sma(close, fast) - sma(close, slow)
-    return np.sign(spread).fillna(0).astype(int)
-
-
 def format_report(result: BacktestResult, config: BacktestConfig) -> str:
     trades = result.trades
     winners = sum(1 for trade in trades if trade.net_pnl > 0)
@@ -296,6 +303,7 @@ def format_report(result: BacktestResult, config: BacktestConfig) -> str:
             f"Trades:           {len(trades)} (win rate {win_rate:.1%})",
             f"Friction paid:    {sum(trade.friction_paid for trade in trades):,.2f} "
             f"({config.friction_rate:.2%} per side)",
+            f"Funding paid:     {sum(trade.funding_paid for trade in trades):,.2f}",
             f"Rejected entries: {result.rejected_entries}",
             f"Daily halts:      {result.daily_halts}",
             f"Halt at end:      {result.halt_reason or 'none'}",
@@ -310,7 +318,7 @@ def format_report(result: BacktestResult, config: BacktestConfig) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run a backtest.")
     parser.add_argument("--exchange", default="binance")
-    parser.add_argument("--symbol", default="BTC/USDC:USDC")
+    parser.add_argument("--symbol", default=DEFAULT_PERPETUAL_SYMBOL)
     parser.add_argument("--timeframe", default="4h")
     parser.add_argument("--days", type=int, default=365)
     parser.add_argument("--dummy", action="store_true", help="use synthetic random-walk data")
@@ -320,6 +328,7 @@ def main() -> None:
 
     if arguments.dummy:
         ohlc = make_dummy_ohlc(arguments.days, arguments.timeframe, arguments.seed)
+        funding_rates = None
         source = f"SYNTHETIC random walk (seed {arguments.seed}), labelled {arguments.symbol}"
     else:
         path = history_path(DATA_DIR, arguments.exchange, arguments.symbol, arguments.timeframe)
@@ -329,6 +338,13 @@ def main() -> None:
                 f"--exchange {arguments.exchange} --symbol {arguments.symbol} "
                 f"--timeframe {arguments.timeframe} --days {arguments.days}"
             )
+        funding_file = history_path(
+            DATA_DIR, arguments.exchange, arguments.symbol, FUNDING_FILE_LABEL
+        )
+        is_perpetual = ":" in arguments.symbol
+        if is_perpetual and not funding_file.exists():
+            parser.error(f"no cached funding history at {funding_file}; run src.exchange first")
+        funding_rates = load_funding(funding_file) if is_perpetual else None
         history = load_ohlcv(path)
         ohlc = history[history.index >= history.index[-1] - pd.Timedelta(days=arguments.days)]
         source = (
@@ -337,9 +353,7 @@ def main() -> None:
         )
 
     config = BacktestConfig(friction_rate=arguments.friction)
-    result = run_backtest(
-        ohlc, sma_crossover_signals(ohlc["close"]), load_settings().risk, config
-    )
+    result = run_backtest(ohlc, generate_signals(ohlc), load_settings().risk, config, funding_rates)
     print(f"Data: {source}")
     print(format_report(result, config))
 

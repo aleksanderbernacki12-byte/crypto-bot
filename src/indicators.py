@@ -49,3 +49,15 @@ def atr(high: pd.Series, low: pd.Series, close: pd.Series, period: int) -> pd.Se
         [high - low, (high - previous_close).abs(), (low - previous_close).abs()], axis=1
     ).max(axis=1)
     return _seeded_average(true_range, period, alpha=1 / period)
+
+
+def prior_highest(values: pd.Series, period: int) -> pd.Series:
+    """Highest value of the `period` bars before the current one."""
+    _require_positive_period(period)
+    return values.rolling(window=period, min_periods=period).max().shift(1)
+
+
+def prior_lowest(values: pd.Series, period: int) -> pd.Series:
+    """Lowest value of the `period` bars before the current one."""
+    _require_positive_period(period)
+    return values.rolling(window=period, min_periods=period).min().shift(1)
