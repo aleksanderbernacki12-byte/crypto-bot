@@ -1,4 +1,4 @@
-"""Signal generation: a Donchian breakout filtered by the EMA trend."""
+"""Signal generation: a Donchian breakout filtered by the EMA trend, with a Donchian exit."""
 
 from enum import IntEnum
 
@@ -13,11 +13,14 @@ class Signal(IntEnum):
     LONG = 1
     SHORT = -1
     EXIT = 2
+    EXIT_LONG = 3
+    EXIT_SHORT = -3
 
 
 def generate_signals(
     ohlc: pd.DataFrame,
     breakout_period: int = 20,
+    exit_period: int = 10,
     ema_fast_period: int = 50,
     ema_slow_period: int = 200,
 ) -> pd.Series:
@@ -28,5 +31,12 @@ def generate_signals(
 
     is_long = (close > prior_highest(ohlc["high"], breakout_period)) & (ema_fast > ema_slow)
     is_short = (close < prior_lowest(ohlc["low"], breakout_period)) & (ema_fast < ema_slow)
-    values = np.select([is_long, is_short], [Signal.LONG, Signal.SHORT], default=Signal.HOLD)
+    exits_long = close < prior_lowest(ohlc["low"], exit_period)
+    exits_short = close > prior_highest(ohlc["high"], exit_period)
+    # An entry comes first because it also closes the opposite position when it executes.
+    values = np.select(
+        [is_long, is_short, exits_long, exits_short],
+        [Signal.LONG, Signal.SHORT, Signal.EXIT_LONG, Signal.EXIT_SHORT],
+        default=Signal.HOLD,
+    )
     return pd.Series(values, index=ohlc.index, name="signal", dtype=int)

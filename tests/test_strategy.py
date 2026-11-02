@@ -6,7 +6,7 @@ from src.backtest import make_dummy_ohlc
 from src.strategy import Signal, generate_signals
 
 # Short periods keep the hand-built price paths below readable.
-FAST_PARAMS = {"breakout_period": 3, "ema_fast_period": 5, "ema_slow_period": 20}
+FAST_PARAMS = {"breakout_period": 3, "exit_period": 2, "ema_fast_period": 5, "ema_slow_period": 20}
 
 
 def make_frame(closes: list[float]) -> pd.DataFrame:
@@ -39,7 +39,7 @@ def test_upside_breakout_in_a_downtrend_is_not_a_long() -> None:
     frame = make_frame(closes)
 
     assert frame["close"].iloc[-1] > frame["high"].iloc[-4:-1].max()
-    assert generate_signals(frame, **FAST_PARAMS).iloc[-1] == Signal.HOLD
+    assert generate_signals(frame, **FAST_PARAMS).iloc[-1] == Signal.EXIT_SHORT
 
 
 def test_downside_breakout_in_an_uptrend_is_not_a_short() -> None:
@@ -48,7 +48,7 @@ def test_downside_breakout_in_an_uptrend_is_not_a_short() -> None:
     frame = make_frame(closes)
 
     assert frame["close"].iloc[-1] < frame["low"].iloc[-4:-1].min()
-    assert generate_signals(frame, **FAST_PARAMS).iloc[-1] == Signal.HOLD
+    assert generate_signals(frame, **FAST_PARAMS).iloc[-1] == Signal.EXIT_LONG
 
 
 def test_uptrend_without_a_breakout_holds() -> None:
@@ -76,7 +76,7 @@ def test_bar_with_its_own_extreme_can_still_break_out() -> None:
 def test_no_signal_before_the_slow_ema_is_ready() -> None:
     signals = generate_signals(make_frame(rising(250)))
 
-    assert (signals.iloc[:199] == Signal.HOLD).all()
+    assert not signals.iloc[:199].isin([Signal.LONG, Signal.SHORT]).any()
     assert signals.iloc[199] == Signal.LONG
 
 
@@ -105,8 +105,64 @@ def test_future_price_shock_does_not_change_past_signals() -> None:
     )
 
 
+def test_close_below_the_prior_low_exits_a_long() -> None:
+    closes = rising()
+    closes.append(closes[-1] - 1.75)
+    frame = make_frame(closes)
+
+    assert frame["close"].iloc[-1] < frame["low"].iloc[-3:-1].min()
+    assert generate_signals(frame, **FAST_PARAMS).iloc[-1] == Signal.EXIT_LONG
+
+
+def test_close_above_the_prior_high_exits_a_short() -> None:
+    closes = falling()
+    closes.append(closes[-1] + 1.75)
+    frame = make_frame(closes)
+
+    assert frame["close"].iloc[-1] > frame["high"].iloc[-3:-1].max()
+    assert generate_signals(frame, **FAST_PARAMS).iloc[-1] == Signal.EXIT_SHORT
+
+
+def test_close_exactly_at_the_prior_low_does_not_exit() -> None:
+    closes = rising()
+    closes.append(closes[-1] - 1.5)
+    frame = make_frame(closes)
+
+    assert frame["close"].iloc[-1] == frame["low"].iloc[-3:-1].min()
+    assert generate_signals(frame, **FAST_PARAMS).iloc[-1] == Signal.HOLD
+
+
+def test_exit_channel_uses_the_exit_period_not_the_entry_period() -> None:
+    # Below the 2-bar low but above the 3-bar low, so only the exit rule can fire.
+    closes = rising()
+    closes.append(closes[-1] - 1.75)
+    frame = make_frame(closes)
+
+    assert frame["close"].iloc[-1] > frame["low"].iloc[-4:-1].min()
+    assert generate_signals(frame, **FAST_PARAMS).iloc[-1] == Signal.EXIT_LONG
+
+
+def test_entry_signal_takes_priority_over_the_exit_it_implies() -> None:
+    # Breaking the 20-bar low also breaks the 10-bar low, and a short entry must not be lost.
+    assert generate_signals(make_frame(falling()), **FAST_PARAMS).iloc[-1] == Signal.SHORT
+    assert generate_signals(make_frame(rising()), **FAST_PARAMS).iloc[-1] == Signal.LONG
+
+
+def test_default_exit_period_is_ten_bars() -> None:
+    frame = make_dummy_ohlc(days=200, timeframe="4h", seed=2)
+
+    pd.testing.assert_series_equal(generate_signals(frame), generate_signals(frame, exit_period=10))
+    assert not generate_signals(frame).equals(generate_signals(frame, exit_period=5))
+
+
 @pytest.mark.parametrize("seed", [1, 2, 3])
-def test_output_contains_only_entry_or_hold_signals(seed: int) -> None:
+def test_output_contains_only_strategy_signals(seed: int) -> None:
     signals = generate_signals(make_dummy_ohlc(days=300, timeframe="4h", seed=seed))
 
-    assert set(np.unique(signals)) <= {Signal.HOLD, Signal.LONG, Signal.SHORT}
+    assert set(np.unique(signals)) <= {
+        Signal.HOLD,
+        Signal.LONG,
+        Signal.SHORT,
+        Signal.EXIT_LONG,
+        Signal.EXIT_SHORT,
+    }

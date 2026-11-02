@@ -21,7 +21,8 @@ def store() -> Iterator[RiskStateStore]:
 
 
 def make_manager(store: RiskStateStore, baseline: float | None = 10_000.0) -> RiskManager:
-    manager = RiskManager(RiskConfig(), store)
+    # Sizing tests use a round 1% risk rather than the live default.
+    manager = RiskManager(RiskConfig(risk_per_trade=0.01), store)
     if baseline is not None:
         manager.kill_switch_reason(AccountState(baseline, NOW))
     return manager
@@ -333,3 +334,13 @@ def test_default_limits_are_one_times_leverage_and_ten_percent_drawdown() -> Non
     config = RiskConfig()
     assert config.max_leverage == 1.0
     assert config.max_drawdown == 0.10
+    assert config.risk_per_trade == 0.0025
+    assert config.atr_stop_multiplier == 2.0
+
+
+def test_default_risk_sizes_a_quarter_percent_loss_at_the_stop(store: RiskStateStore) -> None:
+    manager = RiskManager(RiskConfig(), store)
+
+    decision = manager.evaluate_entry(Side.LONG, 100.0, 5.0, healthy())
+
+    assert decision.quantity * (100.0 - 90.0) == pytest.approx(25.0)

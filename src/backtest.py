@@ -77,8 +77,10 @@ class _OpenPosition:
         return 1 if self.side is Side.LONG else -1
 
     @property
-    def opposite_signal(self) -> Signal:
-        return Signal.SHORT if self.side is Side.LONG else Signal.LONG
+    def closing_signals(self) -> tuple[Signal, ...]:
+        if self.side is Side.LONG:
+            return (Signal.EXIT, Signal.EXIT_LONG, Signal.SHORT)
+        return (Signal.EXIT, Signal.EXIT_SHORT, Signal.LONG)
 
     def gross_pnl(self, price: float) -> float:
         return self.direction * self.quantity * (price - self.entry_price)
@@ -182,7 +184,7 @@ def _simulate(
             if close_halt_reason is not None or open_halt_reason is not None:
                 close_position(position, index, bar_open, "kill_switch")
                 position = None
-            elif signal in (Signal.EXIT, position.opposite_signal):
+            elif signal in position.closing_signals:
                 close_position(position, index, bar_open, "signal")
                 position = None
 

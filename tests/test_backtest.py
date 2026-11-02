@@ -10,7 +10,8 @@ from src.config import BacktestConfig, RiskConfig
 from src.risk_manager import Side
 from src.strategy import Signal, generate_signals
 
-RISK = RiskConfig()
+# Hand calculations below use a round 1% risk rather than the live default.
+RISK = RiskConfig(risk_per_trade=0.01)
 # With the frame below ATR(2) is 2, so a 2x stop is 4 away, and 1% risk on 10k sizes to 25 units.
 CONFIG = BacktestConfig(atr_period=2, friction_rate=0.0015)
 
@@ -130,6 +131,54 @@ def test_trade_pnl_reconciles_with_equity_including_funding() -> None:
     assert result.equity_curve.iloc[-1] == pytest.approx(
         10_000.0 + sum(trade.net_pnl for trade in result.trades)
     )
+
+
+def test_long_exit_signal_closes_a_long_at_next_open() -> None:
+    frame = make_frame([100.0, 100.0, 100.0, 100.0, 100.0, 105.0, 105.0])
+    signals = pd.Series(Signal.HOLD, index=frame.index)
+    signals.iloc[2] = Signal.LONG
+    signals.iloc[4] = Signal.EXIT_LONG
+
+    trade = run_backtest(frame, signals, RISK, CONFIG).trades[0]
+
+    assert trade.exit_reason == "signal"
+    assert trade.exit_time == frame.index[5]
+    assert trade.exit_price == 105.0
+
+
+def test_short_exit_signal_closes_a_short() -> None:
+    frame = make_frame([100.0] * 7)
+    signals = pd.Series(Signal.HOLD, index=frame.index)
+    signals.iloc[2] = Signal.SHORT
+    signals.iloc[4] = Signal.EXIT_SHORT
+
+    trade = run_backtest(frame, signals, RISK, CONFIG).trades[0]
+
+    assert trade.exit_reason == "signal"
+    assert trade.exit_time == frame.index[5]
+
+
+def test_exit_signal_for_the_other_side_keeps_the_position() -> None:
+    frame = make_frame([100.0] * 7)
+    long_signals = pd.Series(Signal.HOLD, index=frame.index)
+    long_signals.iloc[2] = Signal.LONG
+    long_signals.iloc[4] = Signal.EXIT_SHORT
+    short_signals = pd.Series(Signal.HOLD, index=frame.index)
+    short_signals.iloc[2] = Signal.SHORT
+    short_signals.iloc[4] = Signal.EXIT_LONG
+
+    assert run_backtest(frame, long_signals, RISK, CONFIG).trades[0].exit_reason == "end_of_data"
+    assert run_backtest(frame, short_signals, RISK, CONFIG).trades[0].exit_reason == "end_of_data"
+
+
+def test_exit_signal_while_flat_does_nothing() -> None:
+    frame = make_frame([100.0] * 5)
+    signals = pd.Series(Signal.EXIT_LONG, index=frame.index)
+
+    result = run_backtest(frame, signals, RISK, CONFIG)
+
+    assert result.trades == []
+    assert result.rejected_entries == 0
 
 
 def test_signal_executes_at_next_bar_open() -> None:

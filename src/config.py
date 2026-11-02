@@ -17,7 +17,7 @@ class TradingMode(str, Enum):
 class RiskConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    risk_per_trade: float = Field(default=0.01, gt=0, le=0.10, allow_inf_nan=False)
+    risk_per_trade: float = Field(default=0.0025, gt=0, le=0.10, allow_inf_nan=False)
     atr_stop_multiplier: float = Field(default=2.0, gt=0, allow_inf_nan=False)
     max_leverage: float = Field(default=1.0, gt=0, le=1.0, allow_inf_nan=False)
     max_drawdown: float = Field(default=0.10, gt=0, le=0.10, allow_inf_nan=False)

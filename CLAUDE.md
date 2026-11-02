@@ -37,3 +37,26 @@ Bygg och underhåll följande struktur:
     ├── test_risk.py        # Verifierar positionsstorlek och kill-switches
     └── test_backtest.py    # Verifierar friktionsberäkningar
 ```
+
+## 4. Handelsstrategi & Matematiska Regler (Uppdaterad)
+Systemet implementerar en Trend- & Breakout-strategi (Long/Short) på `4h`:
+
+- **Indikatorer (`indicators.py`):**
+  - `high_20`: 20-perioders rullande högsta (`df['high'].shift(1).rolling(20).max()`)
+  - `low_20`: 20-perioders rullande lägsta (`df['low'].shift(1).rolling(20).min()`)
+  - `high_10`: 10-perioders rullande högsta (används för Short exit)
+  - `low_10`: 10-perioders rullande lägsta (används för Long exit)
+  - `ema_50` & `ema_200`: Trendfilter.
+  - `atr_14`: 14-perioders ATR.
+
+- **In- och Utgångsregler (`strategy.py`):**
+  - **LONG ENTRY:** Stängningskurs > `high_20` OCH `ema_50` > `ema_200`.
+  - **LONG EXIT:** Stängningskurs < `low_10` (dynamisk trailing exit) ELLER hård ATR-stop träffas.
+  - **SHORT ENTRY:** Stängningskurs < `low_20` OCH `ema_50` < `ema_200`.
+  - **SHORT EXIT:** Stängningskurs > `high_10` (dynamisk trailing exit) ELLER hård ATR-stop träffas.
+
+## 5. Riskregler (`risk_manager.py`)
+1. **Risk per affär:** `0.0025` (0.25 % av kontots värde).
+2. **Initial Stop-Loss:** Sätts vid entry till `2.0 * ATR` från inköpspriset. (Denna flyttas inte, men 10-perioders-exiten ovan agerar glidande vinsthemtagning).
+3. **Max Hävstång:** `1.0x`
+4. **Max Drawdown (Kill-switch):** `10.0 %` från High-Water Mark.
