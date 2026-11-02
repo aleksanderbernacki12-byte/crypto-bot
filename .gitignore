@@ -1,0 +1,17 @@
+# Deny by default: a file is only tracked if it is explicitly allowed below,
+# so secrets, data and local artifacts cannot be committed by accident.
+/*
+
+!/.gitignore
+!/.env.example
+!/CLAUDE.md
+!/pytest.ini
+!/requirements.txt
+
+!/src/
+/src/*
+!/src/*.py
+
+!/tests/
+/tests/*
+!/tests/*.py

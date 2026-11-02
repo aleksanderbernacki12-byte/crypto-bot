@@ -1,0 +1,304 @@
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.backtest import (
+    compute_metrics,
+    make_dummy_ohlc,
+    run_backtest,
+    sma_crossover_signals,
+)
+from src.config import BacktestConfig, RiskConfig
+from src.risk_manager import Side
+
+RISK = RiskConfig()
+# With the frame below ATR(2) is 2, so a 2x stop is 4 away, and 1% risk on 10k sizes to 25 units.
+CONFIG = BacktestConfig(atr_period=2)
+
+
+def make_frame(
+    opens: list[float], highs: list[float] | None = None, lows: list[float] | None = None
+) -> pd.DataFrame:
+    frame = pd.DataFrame(
+        {
+            "open": opens,
+            "high": highs if highs is not None else [price + 1 for price in opens],
+            "low": lows if lows is not None else [price - 1 for price in opens],
+            "close": opens,
+        },
+        index=pd.date_range("2025-01-01", periods=len(opens), freq="4h", tz="UTC"),
+    )
+    return frame
+
+
+def make_signals(frame: pd.DataFrame, values: list[int]) -> pd.Series:
+    return pd.Series(values, index=frame.index)
+
+
+def test_friction_is_charged_on_both_entry_and_exit() -> None:
+    frame = make_frame([100.0] * 7)
+    signals = make_signals(frame, [0, 0, 1, 1, 0, 0, 0])
+
+    result = run_backtest(frame, signals, RISK, CONFIG)
+
+    trade = result.trades[0]
+    assert trade.quantity == pytest.approx(25.0)
+    assert trade.friction_paid == pytest.approx(2_500 * 0.0015 * 2)
+    assert trade.net_pnl == pytest.approx(-7.5)
+    assert result.equity_curve.iloc[-1] == pytest.approx(9_992.5)
+
+
+def test_exit_friction_is_charged_on_exit_notional() -> None:
+    frame = make_frame([100.0, 100.0, 100.0, 100.0, 110.0, 110.0])
+    signals = make_signals(frame, [0, 0, 1, 0, 0, 0])
+
+    result = run_backtest(frame, signals, RISK, CONFIG)
+
+    trade = result.trades[0]
+    assert trade.exit_price == 110.0
+    assert trade.friction_paid == pytest.approx(3.75 + 4.125)
+    assert trade.net_pnl == pytest.approx(250.0 - 7.875)
+    assert result.equity_curve.iloc[-1] == pytest.approx(10_242.125)
+
+
+def test_short_profits_when_price_falls() -> None:
+    frame = make_frame([100.0, 100.0, 100.0, 100.0, 90.0, 90.0])
+    signals = make_signals(frame, [0, 0, -1, 0, 0, 0])
+
+    trade = run_backtest(frame, signals, RISK, CONFIG).trades[0]
+
+    assert trade.side is Side.SHORT
+    assert trade.net_pnl == pytest.approx(250.0 - (3.75 + 3.375))
+
+
+def test_zero_friction_leaves_a_flat_trade_at_break_even() -> None:
+    frame = make_frame([100.0] * 7)
+    signals = make_signals(frame, [0, 0, 1, 1, 0, 0, 0])
+
+    result = run_backtest(frame, signals, RISK, BacktestConfig(atr_period=2, friction_rate=0.0))
+
+    assert result.equity_curve.iloc[-1] == pytest.approx(10_000.0)
+
+
+def test_default_friction_is_fifteen_basis_points() -> None:
+    assert BacktestConfig().friction_rate == 0.0015
+
+
+def test_funding_is_charged_per_held_bar() -> None:
+    frame = make_frame([100.0] * 7)
+    signals = make_signals(frame, [0, 0, 1, 1, 0, 0, 0])
+    config = BacktestConfig(atr_period=2, funding_rate_per_bar=0.0001)
+
+    result = run_backtest(frame, signals, RISK, config)
+
+    assert result.trades[0].funding_paid == pytest.approx(2 * 2_500 * 0.0001)
+    assert result.equity_curve.iloc[-1] == pytest.approx(9_992.0)
+
+
+def test_signal_executes_at_next_bar_open() -> None:
+    frame = make_frame([100.0, 100.0, 100.0, 103.0, 103.0, 103.0])
+    signals = make_signals(frame, [0, 0, 1, 1, 1, 1])
+
+    trade = run_backtest(frame, signals, RISK, CONFIG).trades[0]
+
+    assert trade.entry_time == frame.index[3]
+    assert trade.entry_price == 103.0
+
+
+def test_engine_has_no_look_ahead() -> None:
+    frame = make_dummy_ohlc(days=120, timeframe="4h", seed=3)
+    signals = sma_crossover_signals(frame["close"])
+    full = run_backtest(frame, signals, RISK, BacktestConfig())
+
+    cutoff = 400
+    truncated = run_backtest(frame.iloc[:cutoff], signals.iloc[:cutoff], RISK, BacktestConfig())
+
+    # The final truncated bar differs only by the forced end-of-data exit.
+    pd.testing.assert_series_equal(
+        truncated.equity_curve.iloc[:-1], full.equity_curve.iloc[: cutoff - 1], check_exact=True
+    )
+
+
+def test_long_stop_fills_at_stop_price() -> None:
+    frame = make_frame(
+        [100.0] * 6,
+        lows=[99.0, 99.0, 99.0, 99.0, 95.0, 99.0],
+    )
+    signals = make_signals(frame, [0, 0, 1, 1, 1, 1])
+
+    trade = run_backtest(frame, signals, RISK, CONFIG).trades[0]
+
+    assert trade.exit_reason == "stop"
+    assert trade.exit_price == 96.0
+    assert trade.exit_time == frame.index[4]
+
+
+def test_long_stop_fills_at_open_when_price_gaps_through_it() -> None:
+    frame = make_frame([100.0, 100.0, 100.0, 100.0, 92.0, 92.0])
+    signals = make_signals(frame, [0, 0, 1, 1, 1, 1])
+
+    trade = run_backtest(frame, signals, RISK, CONFIG).trades[0]
+
+    assert trade.exit_reason == "stop"
+    assert trade.exit_price == 92.0
+
+
+def test_short_stop_fills_at_stop_price() -> None:
+    frame = make_frame(
+        [100.0] * 6,
+        highs=[101.0, 101.0, 101.0, 101.0, 105.0, 101.0],
+    )
+    signals = make_signals(frame, [0, 0, -1, -1, -1, -1])
+
+    trade = run_backtest(frame, signals, RISK, CONFIG).trades[0]
+
+    assert trade.exit_reason == "stop"
+    assert trade.exit_price == 104.0
+
+
+def test_stopped_out_position_is_not_reentered_until_signal_changes() -> None:
+    frame = make_frame([100.0] * 8, lows=[99.0, 99.0, 99.0, 99.0, 95.0, 99.0, 99.0, 99.0])
+    signals = make_signals(frame, [0, 0, 1, 1, 1, 1, 1, 1])
+
+    assert len(run_backtest(frame, signals, RISK, CONFIG).trades) == 1
+
+
+def test_signal_reversal_closes_and_opens_at_the_same_open() -> None:
+    frame = make_frame([100.0] * 7)
+    signals = make_signals(frame, [0, 0, 1, -1, -1, 0, 0])
+
+    trades = run_backtest(frame, signals, RISK, CONFIG).trades
+
+    assert [trade.side for trade in trades] == [Side.LONG, Side.SHORT]
+    assert trades[0].exit_time == trades[1].entry_time
+
+
+def test_open_position_is_closed_with_friction_at_end_of_data() -> None:
+    frame = make_frame([100.0] * 5)
+    signals = make_signals(frame, [0, 0, 1, 1, 1])
+
+    result = run_backtest(frame, signals, RISK, CONFIG)
+
+    assert result.trades[0].exit_reason == "end_of_data"
+    assert result.equity_curve.iloc[-1] == pytest.approx(9_992.5)
+
+
+def test_position_never_exceeds_one_times_leverage() -> None:
+    frame = make_frame([100.0] * 6, highs=[100.01] * 6, lows=[99.99] * 6)
+    signals = make_signals(frame, [0, 0, 1, 1, 1, 1])
+
+    trade = run_backtest(frame, signals, RISK, CONFIG).trades[0]
+
+    assert trade.quantity * trade.entry_price <= 10_000.0
+
+
+def test_kill_switch_stops_trading_after_max_drawdown() -> None:
+    # Gaps through the stop: 25 units lose 1250, or 12.5%, which breaches the 10% limit.
+    frame = make_frame([100.0, 100.0, 100.0, 100.0, 50.0, 50.0, 50.0, 50.0, 50.0])
+    signals = make_signals(frame, [0, 0, 1, 1, 0, 0, 1, 1, 1])
+
+    result = run_backtest(frame, signals, RISK, CONFIG)
+
+    assert len(result.trades) == 1
+    assert result.halt_reason is not None
+    assert "drawdown" in result.halt_reason
+    assert result.rejected_entries == 1
+
+
+def test_kill_switch_flattens_an_open_position_at_next_open() -> None:
+    # The fall to 60 stays above the wide stop at 40 but breaches the daily loss limit,
+    # so only the kill switch can close this position.
+    risk = RiskConfig(risk_per_trade=0.10, atr_stop_multiplier=30.0)
+    frame = make_frame([100.0, 100.0, 100.0, 100.0, 60.0, 60.0, 60.0])
+    signals = make_signals(frame, [0, 0, 1, 1, 1, 1, 1])
+
+    trade = run_backtest(frame, signals, risk, CONFIG).trades[0]
+
+    assert trade.exit_reason == "kill_switch"
+    assert trade.exit_time == frame.index[5]
+
+
+def test_metrics_cagr_over_two_years() -> None:
+    index = pd.DatetimeIndex(["2023-01-01", "2024-12-31 12:00"], tz="UTC")
+    metrics = compute_metrics(pd.Series([10_000.0, 12_100.0], index=index), [])
+    assert metrics.cagr == pytest.approx(0.10)
+
+
+def test_metrics_max_drawdown() -> None:
+    index = pd.date_range("2025-01-01", periods=4, freq="D", tz="UTC")
+    metrics = compute_metrics(pd.Series([100.0, 120.0, 90.0, 130.0], index=index), [])
+    assert metrics.max_drawdown == pytest.approx(0.25)
+
+
+def test_metrics_sharpe_is_annualized_from_bar_returns() -> None:
+    index = pd.date_range("2025-01-01", periods=4, freq="D", tz="UTC")
+    equity = pd.Series([100.0, 101.0, 100.0, 102.0], index=index)
+    returns = np.array([101 / 100 - 1, 100 / 101 - 1, 102 / 100 - 1])
+
+    metrics = compute_metrics(equity, [])
+
+    expected = returns.mean() / returns.std(ddof=1) * math.sqrt(365.25)
+    assert metrics.sharpe == pytest.approx(expected)
+
+
+def test_metrics_sharpe_is_undefined_without_variance() -> None:
+    index = pd.date_range("2025-01-01", periods=3, freq="D", tz="UTC")
+    assert math.isnan(compute_metrics(pd.Series([100.0] * 3, index=index), []).sharpe)
+
+
+@pytest.mark.parametrize(
+    ("trade_pnls", "expected"),
+    [([100.0, -50.0, 50.0], 3.0), ([100.0], math.inf), ([-100.0], 0.0)],
+)
+def test_metrics_profit_factor(trade_pnls: list[float], expected: float) -> None:
+    index = pd.date_range("2025-01-01", periods=2, freq="D", tz="UTC")
+    metrics = compute_metrics(pd.Series([100.0, 101.0], index=index), trade_pnls)
+    assert metrics.profit_factor == expected
+
+
+def test_metrics_profit_factor_is_undefined_without_trades() -> None:
+    index = pd.date_range("2025-01-01", periods=2, freq="D", tz="UTC")
+    assert math.isnan(compute_metrics(pd.Series([100.0, 101.0], index=index), []).profit_factor)
+
+
+def test_dummy_data_is_reproducible_and_internally_consistent() -> None:
+    frame = make_dummy_ohlc(days=30, timeframe="4h", seed=1)
+
+    pd.testing.assert_frame_equal(frame, make_dummy_ohlc(days=30, timeframe="4h", seed=1))
+    assert len(frame) == 180
+    assert (frame["high"] >= frame[["open", "close"]].max(axis=1)).all()
+    assert (frame["low"] <= frame[["open", "close"]].min(axis=1)).all()
+    assert (frame["low"] > 0).all()
+
+
+def test_friction_lowers_the_result_on_identical_trades() -> None:
+    frame = make_dummy_ohlc(days=120, timeframe="4h", seed=5)
+    signals = sma_crossover_signals(frame["close"])
+    # A wider daily limit keeps both runs trading, so the signals and exits line up.
+    loose = RiskConfig(max_daily_loss=0.10)
+
+    with_friction = run_backtest(frame, signals, loose, BacktestConfig())
+    without = run_backtest(frame, signals, loose, BacktestConfig(friction_rate=0.0))
+
+    assert with_friction.trades
+    assert with_friction.equity_curve.iloc[-1] < without.equity_curve.iloc[-1]
+
+
+def test_missing_column_is_rejected() -> None:
+    frame = make_frame([100.0] * 3).drop(columns="low")
+    with pytest.raises(ValueError):
+        run_backtest(frame, pd.Series([0, 0, 0], index=frame.index), RISK, CONFIG)
+
+
+def test_misaligned_signals_are_rejected() -> None:
+    frame = make_frame([100.0] * 3)
+    with pytest.raises(ValueError):
+        run_backtest(frame, pd.Series([0, 0]), RISK, CONFIG)
+
+
+def test_unknown_signal_value_is_rejected() -> None:
+    frame = make_frame([100.0] * 3)
+    with pytest.raises(ValueError):
+        run_backtest(frame, make_signals(frame, [0, 2, 0]), RISK, CONFIG)
