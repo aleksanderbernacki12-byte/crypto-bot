@@ -2,16 +2,10 @@
 
 import os
 from collections.abc import Mapping
-from enum import Enum
 from typing import Self
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
-
-
-class TradingMode(str, Enum):
-    PAPER = "paper"
-    LIVE = "live"
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class RiskConfig(BaseModel):
@@ -41,19 +35,7 @@ class BacktestConfig(BaseModel):
 class Settings(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    mode: TradingMode = TradingMode.PAPER
-    exchange_id: str | None = None
-    exchange_api_key: SecretStr | None = None
-    exchange_api_secret: SecretStr | None = None
     risk: RiskConfig = RiskConfig()
-
-    @model_validator(mode="after")
-    def live_mode_requires_credentials(self) -> Self:
-        if self.mode is TradingMode.LIVE and not (
-            self.exchange_id and self.exchange_api_key and self.exchange_api_secret
-        ):
-            raise ValueError("live mode requires exchange id, API key and API secret")
-        return self
 
 
 RISK_VARIABLES = {
@@ -64,32 +46,15 @@ RISK_VARIABLES = {
     "MAX_DAILY_LOSS": "max_daily_loss",
 }
 
-SETTINGS_VARIABLES = {
-    "TRADING_MODE": "mode",
-    "EXCHANGE_ID": "exchange_id",
-    "EXCHANGE_API_KEY": "exchange_api_key",
-    "EXCHANGE_API_SECRET": "exchange_api_secret",
-}
-
-
-def _select_present(
-    environment: Mapping[str, str | None], variables: Mapping[str, str]
-) -> dict[str, str]:
-    # Blank values come from an unedited copy of .env.example and must mean "use the default".
-    return {
-        field: value
-        for variable, field in variables.items()
-        if (value := environment.get(variable))
-    }
-
 
 def load_settings(environment: Mapping[str, str | None] | None = None) -> Settings:
     """Build settings from the given mapping, or from .env overlaid by the process environment."""
     if environment is None:
         environment = {**dotenv_values(), **os.environ}
-    return Settings.model_validate(
-        {
-            **_select_present(environment, SETTINGS_VARIABLES),
-            "risk": _select_present(environment, RISK_VARIABLES),
-        }
-    )
+    # Blank values come from an unedited copy of .env.example and must mean "use the default".
+    risk = {
+        field: value
+        for variable, field in RISK_VARIABLES.items()
+        if (value := environment.get(variable))
+    }
+    return Settings.model_validate({"risk": risk})

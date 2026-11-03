@@ -196,7 +196,7 @@ def run_backtest(
 ) -> BacktestResult:
     """Simulate `signals`, known after each bar close, through the risk engine."""
     _validate_inputs(ohlc, signals)
-    # A simulated breach must never trip the persistent live kill switch.
+    # A simulated breach must never trip a persistent kill switch on disk.
     with closing(RiskStateStore(":memory:")) as state_store:
         return _simulate(ohlc, signals, RiskManager(risk_config, state_store), config, funding_rates)
 
@@ -386,7 +386,7 @@ def run_portfolio(
     config: BacktestConfig,
 ) -> PortfolioResult:
     """Trade every market from one account under account-wide leverage and kill-switch limits."""
-    # A simulated breach must never trip the persistent live kill switch.
+    # A simulated breach must never trip a persistent kill switch on disk.
     with closing(RiskStateStore(":memory:")) as state_store:
         return _simulate_portfolio(
             markets, RiskManager(risk_config, state_store), risk_config.max_leverage, config

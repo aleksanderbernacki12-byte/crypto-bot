@@ -1,4 +1,4 @@
-"""CCXT wrapper with rate limiting, retries, sandbox support and an OHLCV history cache."""
+"""Public CCXT market data with rate limiting, retries and a local history cache."""
 
 import argparse
 import logging
@@ -47,21 +47,11 @@ class MarketSource(Protocol):
     def market(self, symbol: str) -> Any: ...
 
 
-def create_exchange(
-    exchange_id: str,
-    api_key: str | None = None,
-    api_secret: str | None = None,
-    sandbox: bool = False,
-) -> Any:
+def create_exchange(exchange_id: str) -> Any:
+    """Create an unauthenticated connection, which can only reach public market data."""
     if exchange_id not in ccxt.exchanges:
         raise ValueError(f"unknown exchange: {exchange_id}")
-    options: dict[str, Any] = {"enableRateLimit": True}
-    if api_key and api_secret:
-        options |= {"apiKey": api_key, "secret": api_secret}
-    exchange = getattr(ccxt, exchange_id)(options)
-    if sandbox:
-        exchange.set_sandbox_mode(True)
-    return exchange
+    return getattr(ccxt, exchange_id)({"enableRateLimit": True})
 
 
 def require_perpetual(exchange: MarketSource, symbol: str) -> None:

@@ -63,5 +63,6 @@ Systemet implementerar en Trend- & Breakout-strategi (Long/Short) på `4h`:
 
 ## 6. Projektstatus: ARKIVERAT (NO-GO)
 Strategin underkändes i portföljtestet 2026-11-03 (`python -m src.backtest --portfolio`): Max Drawdown 10,32 % mot kravet under 10 %, med hård kill-switch 2020-10-20.
+- All kod för LIVE-läge, API-nycklar och sandbox är borttagen, så `exchange.py` kan bara hämta publik data. Beskrivningarna av sandbox och orderläggning i avsnitt 1–3 gäller inte längre.
 - Projektet är en backtest- och riskmotor utan live-koppling. `src/execution.py` och `src/main.py` är avsiktligt tomma, och kommandot för Paper/Sandbox-läge i avsnitt 2 fungerar inte.
 - Bygg ingen orderläggning eller live-körning utan ett nytt, uttryckligt beslut och ett nytt GO på förbestämda kriterier.
