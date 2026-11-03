@@ -83,6 +83,9 @@ class RiskManager:
             return reason
         return None
 
+    def hard_halt_active(self) -> bool:
+        return self._store.active_reason() is not None
+
     def _roll_forward(self, equity: float, day: date) -> AccountSnapshot:
         stored = self._store.load_account_snapshot()
         if stored is None:

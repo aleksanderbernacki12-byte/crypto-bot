@@ -2,7 +2,7 @@
 
 import argparse
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -114,6 +114,26 @@ class BasketResult:
     shared_equity: pd.Series
     metrics: Metrics
     peak_exposure: float
+    verdict: GoNoGo
+
+
+@dataclass(frozen=True)
+class PortfolioResult:
+    equity_curve: pd.Series
+    trades_by_market: dict[str, list[Trade]]
+    metrics: Metrics
+    halt_reason: str | None
+    halt_time: pd.Timestamp | None
+    rejected_entries: int
+    scaled_entries: int
+    daily_halts: int
+    peak_exposure_at_open: float
+    peak_exposure_at_close: float
+
+
+@dataclass(frozen=True)
+class PortfolioBasket:
+    result: PortfolioResult
     verdict: GoNoGo
 
 
@@ -288,6 +308,255 @@ def _simulate(
         halt_reason=close_halt_reason,
         rejected_entries=rejected_entries,
         daily_halts=risk_manager.daily_halts_tripped,
+    )
+
+
+@dataclass(frozen=True)
+class _AlignedMarket:
+    name: str
+    opens: np.ndarray
+    highs: np.ndarray
+    lows: np.ndarray
+    closes: np.ndarray
+    signals: np.ndarray
+    atr_values: np.ndarray
+    funding: np.ndarray
+    last_bar: int
+
+
+def _align_market(
+    name: str,
+    ohlc: pd.DataFrame,
+    signals: pd.Series,
+    funding_rates: pd.Series | None,
+    index: pd.DatetimeIndex,
+    config: BacktestConfig,
+) -> _AlignedMarket:
+    _validate_inputs(ohlc, signals)
+    aligned = ohlc.reindex(index)
+    atr_values = atr(ohlc["high"], ohlc["low"], ohlc["close"], config.atr_period).reindex(index)
+    return _AlignedMarket(
+        name=name,
+        opens=aligned["open"].to_numpy(dtype=float),
+        highs=aligned["high"].to_numpy(dtype=float),
+        lows=aligned["low"].to_numpy(dtype=float),
+        closes=aligned["close"].to_numpy(dtype=float),
+        signals=signals.reindex(index, fill_value=int(Signal.HOLD)).to_numpy(dtype=int),
+        atr_values=atr_values.to_numpy(dtype=float),
+        funding=_funding_per_bar(funding_rates, index),
+        last_bar=int(index.get_indexer([ohlc.index[-1]])[0]),
+    )
+
+
+def _close_quantity(
+    position: _OpenPosition,
+    quantity: float,
+    time: pd.Timestamp,
+    price: float,
+    reason: str,
+    friction_rate: float,
+) -> tuple[Trade, float]:
+    """Close all or part of a position, returning the trade and the resulting cash change."""
+    share = quantity / position.quantity
+    exit_friction = quantity * price * friction_rate
+    friction_paid = position.friction_paid * share + exit_friction
+    funding_paid = position.funding_paid * share
+    gross_pnl = position.direction * quantity * (price - position.entry_price)
+    trade = Trade(
+        side=position.side,
+        entry_time=position.entry_time,
+        exit_time=time,
+        entry_price=position.entry_price,
+        exit_price=price,
+        quantity=quantity,
+        friction_paid=friction_paid,
+        funding_paid=funding_paid,
+        net_pnl=gross_pnl - friction_paid - funding_paid,
+        exit_reason=reason,
+    )
+    position.friction_paid -= position.friction_paid * share
+    position.funding_paid -= funding_paid
+    position.quantity -= quantity
+    return trade, gross_pnl - exit_friction
+
+
+def run_portfolio(
+    markets: Mapping[str, tuple[pd.DataFrame, pd.Series, pd.Series | None]],
+    risk_config: RiskConfig,
+    config: BacktestConfig,
+) -> PortfolioResult:
+    """Trade every market from one account under account-wide leverage and kill-switch limits."""
+    # A simulated breach must never trip the persistent live kill switch.
+    with closing(RiskStateStore(":memory:")) as state_store:
+        return _simulate_portfolio(
+            markets, RiskManager(risk_config, state_store), risk_config.max_leverage, config
+        )
+
+
+def _simulate_portfolio(
+    markets: Mapping[str, tuple[pd.DataFrame, pd.Series, pd.Series | None]],
+    risk_manager: RiskManager,
+    max_leverage: float,
+    config: BacktestConfig,
+) -> PortfolioResult:
+    frames = [ohlc for ohlc, _, _ in markets.values()]
+    index = pd.DatetimeIndex(frames[0].index)
+    for ohlc in frames[1:]:
+        index = index.union(ohlc.index)
+    aligned_markets = [
+        _align_market(name, ohlc, signals, funding_rates, index, config)
+        for name, (ohlc, signals, funding_rates) in markets.items()
+    ]
+    friction_rate = config.friction_rate
+
+    cash = config.initial_capital
+    positions: dict[str, _OpenPosition] = {}
+    last_prices: dict[str, float] = {}
+    trades_by_market: dict[str, list[Trade]] = {name: [] for name in markets}
+    equity_values: list[float] = []
+    close_halt_reason: str | None = None
+    halt_time: pd.Timestamp | None = None
+    rejected_entries = 0
+    scaled_entries = 0
+    peak_exposure_at_open = 0.0
+    peak_exposure_at_close = 0.0
+
+    def account_equity() -> float:
+        return cash + sum(
+            position.gross_pnl(last_prices[name]) for name, position in positions.items()
+        )
+
+    def gross_exposure() -> float:
+        return sum(position.quantity * last_prices[name] for name, position in positions.items())
+
+    def close_part(name: str, quantity: float, time: pd.Timestamp, price: float, reason: str) -> None:
+        nonlocal cash
+        trade, cash_change = _close_quantity(
+            positions[name], quantity, time, price, reason, friction_rate
+        )
+        cash += cash_change
+        trades_by_market[name].append(trade)
+
+    def close_all(name: str, time: pd.Timestamp, price: float, reason: str) -> None:
+        close_part(name, positions[name].quantity, time, price, reason)
+        del positions[name]
+
+    for bar, timestamp in enumerate(index):
+        open_markets = [market for market in aligned_markets if not np.isnan(market.opens[bar])]
+
+        for market in open_markets:
+            last_prices[market.name] = market.opens[bar]
+            position = positions.get(market.name)
+            if position is not None:
+                funding = (
+                    position.direction * position.quantity * market.opens[bar] * market.funding[bar]
+                )
+                cash -= funding
+                position.funding_paid += funding
+
+        open_halt_reason = risk_manager.kill_switch_reason(AccountState(account_equity(), timestamp))
+        if close_halt_reason is not None or open_halt_reason is not None:
+            for name in list(positions):
+                close_all(name, timestamp, last_prices[name], "kill_switch")
+        else:
+            for market in open_markets:
+                position = positions.get(market.name)
+                if position is not None and bar > 0:
+                    signal = Signal(int(market.signals[bar - 1]))
+                    if signal in position.closing_signals:
+                        close_all(market.name, timestamp, market.opens[bar], "signal")
+
+            # Solves for the reduction that lands on the limit after paying its own friction.
+            excess = gross_exposure() - max_leverage * account_equity()
+            if excess > 0:
+                reduction = excess / (1 - max_leverage * friction_rate) / gross_exposure()
+                for name, position in list(positions.items()):
+                    close_part(
+                        name,
+                        position.quantity * reduction,
+                        timestamp,
+                        last_prices[name],
+                        "leverage_cap",
+                    )
+
+        requests = []
+        for market in open_markets:
+            if bar == 0 or market.name in positions:
+                continue
+            signal = Signal(int(market.signals[bar - 1]))
+            if signal not in (Signal.LONG, Signal.SHORT):
+                continue
+            side = Side.LONG if signal is Signal.LONG else Side.SHORT
+            decision = risk_manager.evaluate_entry(
+                side,
+                market.opens[bar],
+                market.atr_values[bar - 1],
+                AccountState(account_equity(), timestamp),
+            )
+            if decision.approved and decision.stop_price is not None:
+                requests.append((market, side, decision.quantity, decision.stop_price))
+            else:
+                rejected_entries += 1
+
+        if requests:
+            wanted_notional = sum(
+                quantity * market.opens[bar] for market, _, quantity, _ in requests
+            )
+            # Entry friction lowers equity, so the budget must leave room for it.
+            budget = max(0.0, max_leverage * account_equity() - gross_exposure()) / (
+                1 + max_leverage * friction_rate
+            )
+            scale = min(1.0, budget / wanted_notional)
+            if scale < 1.0:
+                scaled_entries += len(requests)
+            if scale == 0.0:
+                rejected_entries += len(requests)
+            else:
+                for market, side, quantity, stop_price in requests:
+                    scaled_quantity = quantity * scale
+                    entry_friction = scaled_quantity * market.opens[bar] * friction_rate
+                    cash -= entry_friction
+                    positions[market.name] = _OpenPosition(
+                        side=side,
+                        entry_time=timestamp,
+                        entry_price=market.opens[bar],
+                        quantity=scaled_quantity,
+                        stop_price=stop_price,
+                        friction_paid=entry_friction,
+                    )
+
+        peak_exposure_at_open = max(peak_exposure_at_open, gross_exposure() / account_equity())
+
+        for market in open_markets:
+            position = positions.get(market.name)
+            if position is not None:
+                stop_fill = position.stop_fill(market.opens[bar], market.highs[bar], market.lows[bar])
+                if stop_fill is not None:
+                    close_all(market.name, timestamp, stop_fill, "stop")
+            last_prices[market.name] = market.closes[bar]
+            if market.name in positions and bar == market.last_bar:
+                close_all(market.name, timestamp, market.closes[bar], "end_of_data")
+
+        equity = account_equity()
+        equity_values.append(equity)
+        peak_exposure_at_close = max(peak_exposure_at_close, gross_exposure() / equity)
+        close_halt_reason = risk_manager.kill_switch_reason(AccountState(equity, timestamp))
+        if halt_time is None and risk_manager.hard_halt_active():
+            halt_time = timestamp
+
+    equity_curve = pd.Series(equity_values, index=index, name="equity", dtype=float)
+    pnls = [trade.net_pnl for trades in trades_by_market.values() for trade in trades]
+    return PortfolioResult(
+        equity_curve=equity_curve,
+        trades_by_market=trades_by_market,
+        metrics=compute_metrics(equity_curve, pnls),
+        halt_reason=close_halt_reason,
+        halt_time=halt_time,
+        rejected_entries=rejected_entries,
+        scaled_entries=scaled_entries,
+        daily_halts=risk_manager.daily_halts_tripped,
+        peak_exposure_at_open=peak_exposure_at_open,
+        peak_exposure_at_close=peak_exposure_at_close,
     )
 
 
@@ -545,6 +814,75 @@ def format_basket_report(basket: BasketResult) -> str:
     return "\n".join(lines)
 
 
+def run_portfolio_basket(
+    entries: Sequence[SuiteEntry], data_dir: Path, exchange_id: str, timeframe: str
+) -> PortfolioBasket:
+    """Run the basket on one account with default parameters, ignoring environment overrides."""
+    markets = {}
+    for entry in entries:
+        ohlc, funding_rates = load_market_data(
+            data_dir, exchange_id, entry.symbol, timeframe, entry.since, entry.until
+        )
+        markets[entry.label] = (ohlc, generate_signals(ohlc), funding_rates)
+    result = run_portfolio(markets, RiskConfig(), BacktestConfig())
+    return PortfolioBasket(result=result, verdict=evaluate_go_no_go(result.metrics))
+
+
+def format_portfolio_report(basket: PortfolioBasket) -> str:
+    result = basket.result
+    metrics = result.metrics
+    trades = [trade for market in result.trades_by_market.values() for trade in market]
+    reductions = sum(trade.exit_reason == "leverage_cap" for trade in trades)
+    lines = [
+        "PORTFOLIO (one shared account, account-wide 1.0x leverage and kill switch)",
+        f"Markets:               {len(result.trades_by_market)}",
+        f"Period:                {result.equity_curve.index[0]:%Y-%m-%d} to "
+        f"{result.equity_curve.index[-1]:%Y-%m-%d}",
+        f"Trade records:         {len(trades)} (of which {reductions} leverage reductions)",
+        f"Final equity:          {result.equity_curve.iloc[-1]:,.2f}",
+        f"CAGR:                  {metrics.cagr:.2%}",
+        f"Sharpe ratio:          {metrics.sharpe:.2f}",
+        f"Max drawdown:          {metrics.max_drawdown:.2%}",
+        f"Profit factor:         {metrics.profit_factor:.2f}",
+        f"Win rate:              {metrics.win_rate:.1%}",
+        f"Friction paid:         {sum(trade.friction_paid for trade in trades):,.2f}",
+        f"Funding paid:          {sum(trade.funding_paid for trade in trades):,.2f}",
+        f"Peak exposure at open: {result.peak_exposure_at_open:.3f}x",
+        f"Peak exposure at close: {result.peak_exposure_at_close:.3f}x",
+        f"Scaled entries:        {result.scaled_entries}",
+        f"Rejected entries:      {result.rejected_entries}",
+        f"Daily halts:           {result.daily_halts}",
+        f"Hard kill switch:      "
+        + (
+            f"{result.halt_time:%Y-%m-%d %H:%M} ({result.halt_reason})"
+            if result.halt_time is not None
+            else "not tripped"
+        ),
+        "",
+        "PER MARKET (contribution to the shared account)",
+        f"{'Market':<8}{'Trades':>7}{'Net PnL':>12}{'PF':>7}{'WinRate':>9}",
+    ]
+    for name, market_trades in result.trades_by_market.items():
+        pnls = [trade.net_pnl for trade in market_trades]
+        gross_profit = sum(pnl for pnl in pnls if pnl > 0)
+        gross_loss = -sum(pnl for pnl in pnls if pnl < 0)
+        profit_factor = gross_profit / gross_loss if gross_loss > 0 else math.nan
+        win_rate = sum(pnl > 0 for pnl in pnls) / len(pnls) if pnls else math.nan
+        lines.append(
+            f"{name:<8}{len(pnls):>7}{sum(pnls):>12,.2f}{profit_factor:>7.2f}{win_rate:>9.1%}"
+        )
+    lines.extend(
+        [
+            "",
+            f"Criteria: profit factor > {MIN_BASKET_PROFIT_FACTOR:.2f} and "
+            f"max drawdown < {MAX_BASKET_DRAWDOWN:.2%}",
+        ]
+    )
+    lines.extend(f"  FAILED: {failure}" for failure in basket.verdict.failures)
+    lines.append(f"VERDICT: {'GO' if basket.verdict.passed else 'NO-GO'}")
+    return "\n".join(lines)
+
+
 def format_comparison(rows: Sequence[SuiteRow]) -> str:
     header = (
         f"{'Dataset':<16}{'Bars':>7}{'Miss':>5}{'Trades':>7}{'CAGR':>9}{'Sharpe':>8}{'MaxDD':>8}"
@@ -600,7 +938,20 @@ def main() -> None:
     parser.add_argument(
         "--basket", action="store_true", help="run the basket test and its go/no-go criteria"
     )
+    parser.add_argument(
+        "--portfolio", action="store_true", help="run the basket on one shared account"
+    )
     arguments = parser.parse_args()
+
+    if arguments.portfolio:
+        try:
+            portfolio = run_portfolio_basket(
+                BASKET_SUITE, DATA_DIR, arguments.exchange, arguments.timeframe
+            )
+        except FileNotFoundError as error:
+            parser.error(str(error))
+        print(format_portfolio_report(portfolio))
+        raise SystemExit(0 if portfolio.verdict.passed else 1)
 
     if arguments.basket:
         try:
