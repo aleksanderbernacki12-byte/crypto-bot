@@ -5,6 +5,7 @@
 !/.gitignore
 !/.env.example
 !/CLAUDE.md
+!/README.md
 !/pytest.ini
 !/requirements.txt
 
